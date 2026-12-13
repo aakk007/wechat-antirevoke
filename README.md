@@ -173,7 +173,7 @@ WeChat Tools\
 ├── 微信防撤回.exe          GUI，双击即用（不依赖 Python，图标已嵌入，约 38MB）
 ├── wechat_gui.py           GUI 源码（v2.5：PySide6 液态玻璃三层界面 + 自带更新）
 ├── make_icon.py            生成 app.ico / app.png（Pillow 超采样绘制）
-├── app.ico                 应用图标（微信绿气泡，7 尺寸 16-256）
+├── app.ico                 应用图标（微信绿底 + 两只白气泡，9 尺寸 16-256）
 ├── app.png                 标题栏小图标（96px）
 ├── wechat_antirevoke.py    底层逻辑：定位 / 内存补丁 / 盘补丁 / 还原
 ├── src\
