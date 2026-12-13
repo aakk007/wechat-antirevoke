@@ -29,8 +29,6 @@
 import argparse
 import ctypes
 import ctypes.wintypes as wt
-import hashlib
-import json
 import os
 import re
 import shutil
@@ -98,7 +96,6 @@ KNOWN_BUILDS = {
                      ma_rva=0xFDD90, malloc_rva=0x7BC91DC, cave_rva=0x5CF7A08),
 }
 HOOK_DELTA = 0x75             # 相对 b_off：b_off 是长度写回那条 mov 的起点
-SUFFIX_TXT = " 已阻止"
 SC_CALL_MALLOC = 0x2F         # 模板里两条 call 的 E8 偏移：malloc / 移动赋值
 SC_CALL_MOVE   = 0x6D
 SC_TEMPLATE = bytes.fromhex(
@@ -106,8 +103,6 @@ SC_TEMPLATE = bytes.fromhex(
     "184883F8107204498B3424488D4B0BE8516BFEFF4989C64889C74889D9F3A448"
     "B820E5B7B2E998BBE64989041E6641C7441E08ADA2488D430A4C893424488944"
     "241048894424184C89E94889E2E8D7D093F84883C448415E415D415C5F5E5BC3")
-
-FUNC_PROLOGUE_HINT = b"\x55\x41\x57"   # push rbp; push r15 —— 用于确认拿到的确实是函数入口
 
 PROC_NAMES = ("Weixin.exe",)
 
@@ -240,12 +235,6 @@ def suffix_blob(b):
         rel = (target - (b["cave_rva"] + at + 5)) & 0xFFFFFFFF
         blob[at + 1:at + 5] = struct.pack("<I", rel)
     return bytes(blob)
-
-
-def prefix_supported(pe, info):
-    """后缀补丁里的代码洞 / malloc / 移动赋值三个地址跟 build 绑定，
-    表里没有的版本只装 (B)，不硬写后缀。"""
-    return suffix_build(pe, info) is not None
 
 
 def already_patched(pe, info):
@@ -637,17 +626,6 @@ def glob_bak(path):
         if name.startswith("Weixin.dll.") and ver in name and name.endswith(".bak"):
             return os.path.join(BACKUP_DIR, name)
     return None
-
-
-def sha256(path, limit=None):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(8 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest().upper()
 
 
 # ---------------------------------------------------------------- 主流程
