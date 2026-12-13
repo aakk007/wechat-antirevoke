@@ -1,36 +1,30 @@
 # -*- coding: utf-8 -*-
 """
-微信防撤回补丁工具（通杀版）
-------------------------------------------------------------
-原理（来源：52pojie 教程 tid=2135034，微信 4.1.15.56 防撤回）：
+微信防撤回补丁工具
 
-    撤回处理函数里有一段：
-        mov  rcx, [rbp+0x200]
-        call <取正文长度>
-        nop
-        mov  [rsi+0x248], rax      ; (B) 长度写回
-        ...
-        lea  rcx, [rbp+0x208]
-        call <判断是否替换>
-        nop
-        mov  ebx, eax
-        test al, al                ; (D) 判返回值
-        jne  <替换分支>            ; (E) 非零 -> 把消息替换成「xx撤回了一条消息」
+原理：
+    撤回处理函数先把原消息正文长度写回消息对象 (B)，再把撤回提示覆盖到正文上。
+    把 (B) 的 mov 改成 sub，长度自减为 0，正文不再被覆盖，提示照常插入 —— 原文与提示并存。
 
-    把 (D) 的 test al,al 换成 xor eax,eax（31 C0），al 恒 0、ZF 恒 1，
-    紧跟的 jne 永不跳，执行流落到「重新构造提示」分支前被绕过，
-    消息原文原样保留，界面上也不出现撤回提示 —— 即静默防撤回。
+        (B) 48 89 86 48 02 00 00   mov [rsi+0x248], rax
+        改  48 29 86 48 02 00 00   sub [rsi+0x248], rax
 
-    本工具不写死偏移，用指令形态特征扫描定位，微信更新后重跑即可。
+    提示后缀「已阻止」：把提示替换点（call std::string 移动赋值）改指向代码洞，洞内用 DLL
+    自己的 malloc 分配新缓冲，拼上后缀后再调原移动赋值。只对 KNOWN_BUILDS 里实测过的
+    build 启用，其它版本只装 (B)，不写后缀。
+
+    补丁点不写死偏移：用指令形态特征扫描定位，微信更新后重跑即可；命中多处时报错要求
+    人工确认，不会瞎写。方案出处：52pojie tid=2135034（微信 4.1.15.56 防撤回）。
 
 用法：
-    python "WeChat防撤回.py"              自动模式（微信在跑 -> 内存补丁，没跑 -> 盘补丁）
-    python "WeChat防撤回.py" --mem        强制内存补丁（不重启微信，立即生效，重启后要重打）
-    python "WeChat防撤回.py" --disk       强制盘补丁（永久生效，需先完全退出微信）
-    python "WeChat防撤回.py" --check      只看状态，不写
-    python "WeChat防撤回.py" --restore    从备份还原 DLL
-    python "WeChat防撤回.py" --dry-run    只定位并打印，不写
-    python "WeChat防撤回.py" --dll PATH   指定 Weixin.dll
+    python wechat_antirevoke.py               交互菜单
+    python wechat_antirevoke.py --mem         内存补丁（立即生效，重启微信后失效）
+    python wechat_antirevoke.py --permanent   永久补丁（关微信 -> 改 DLL -> 重开微信）
+    python wechat_antirevoke.py --disk        只改盘（要求微信已完全退出）
+    python wechat_antirevoke.py --check       只看定位结果与补丁状态
+    python wechat_antirevoke.py --restore     从 backups 还原 DLL
+    python wechat_antirevoke.py --dry-run     只定位不写
+    python wechat_antirevoke.py --dll PATH    指定 Weixin.dll
 """
 import argparse
 import ctypes
@@ -70,33 +64,33 @@ LOG_DIR = os.path.join(HERE, "logs")
 
 # ---------------------------------------------------------------- 特征
 # (D) 附近：mov ebx,eax ; (test al,al | xor eax,eax) ; (jne rel32 | jmp rel32;nop) ; mov rdx,[rbp+disp32] ; lea rcx,[rbp+..]
-# 三种形态都要认：原版 `84 C0 0F 85`、早期错误补丁 `31 C0 0F 85`、正确补丁 `84 C0 E9 ... 90`
+# 三种形态都要认，打过历史补丁的 DLL 也要能定位：`84 C0 0F 85`、`31 C0 0F 85`、`84 C0 E9 ... 90`
 SIG_MAIN = re.compile(
     rb"\x89\xC3(?:\x84\xC0|\x31\xC0)(?:\x0F\x85....|\xE9....\x90)"
     rb"\x48\x8B\x95....\x48\x8D\x8D")
 # (B)：nop ; mov [rsi+disp32],rax   （disp32 高 2 字节为 0，结构体偏移不会超过 0xFFFF）
 SIG_BLOCK_B = re.compile(rb"\x90\x48(?:\x89|\x29)\x86..\x00\x00")
 
-PATCH_TEST = b"\x84\xC0"        # test al,al —— 原版，保留
-OLD_TEST = b"\x31\xC0"          # 早期错误补丁 xor eax,eax —— 要改回去
-JCC_ORIG = b"\x0F\x85"          # jne rel32 —— 原版跳转
-JCC_PATCHED = b"\xE9"           # jmp rel32 —— 中间尝试过的补丁
+PATCH_TEST = b"\x84\xC0"        # test al,al —— 原版
+OLD_TEST = b"\x31\xC0"          # 历史补丁留下的 xor eax,eax
+JCC_ORIG = b"\x0F\x85"          # jne rel32 —— 原版
+JCC_PATCHED = b"\xE9"           # 历史补丁留下的 jmp rel32
 
-# 最终方案：把整个撤回处理函数短路成 mov eax,1 ; ret
-# 调用方看到 al=1 就不再执行后续的 0x22C9970（那才是真正"删原文 + 插撤回提示"的地方）
+# 早前版本试过把函数入口短路成 mov eax,1 ; ret：原文保留，但提示也没了，已弃用。
+# 这里只保留识别能力，装机时遇到就顺手还原。
 FUNC_STUB = b"\xB8\x01\x00\x00\x00\xC3"
-ENTRY_ORIG = bytes.fromhex("554157415641")      # 正常函数入口（用于清理早期短路补丁）
+ENTRY_ORIG = bytes.fromhex("554157415641")      # 原函数入口字节
 PATCH_B_MOV = b"\x48\x89\x86"                # mov [rsi+disp32], rax （原版）
 PATCH_B_SUB = b"\x48\x29\x86"                # sub [rsi+disp32], rax （补丁：长度自减为 0）
-# ---------------------------------------------------------------- 前缀补丁
+# ---------------------------------------------------------------- 后缀补丁
 # 目标：把「"XXX" 撤回了一条消息」变成「"XXX" 撤回了一条消息 已阻止」。
-# 做法：只改磁盘 DLL，把 0x22C9302 的 call std::string 移动赋值改成 call 代码洞；
-#       洞内用 DLL 自己的 malloc 分配真实堆 -> 原文 + 后缀 -> 再调原移动赋值 -> ret 回 0x22C9307。
-# 为什么必须走堆（踩坑记录 9.8）：
+# 做法：只改磁盘 DLL，把提示替换点那条 call（移动赋值）改成 call 代码洞；
+#       洞内用 DLL 自己的 malloc 分配真实堆 -> 原文 + 后缀 -> 再调原移动赋值 -> ret 回原下一条指令。
+# 为什么要走 DLL 自己的 malloc：
 #       move-assign 会把源 string 的指针整个偷给目标，目标析构时 free() 它。
 #       若源 string 指向 DLL 映像里的常量 -> free 映像地址 -> 0xC0000374 堆损坏 / 0xc0000005。
 # 后缀补丁与本 build 绑定：移动赋值、DLL 自带 malloc、代码洞三者地址都要对得上，
-# 否则只装 (B)（原文保留 + 原提示），绝不瞎写。新增版本在 KNOWN_BUILDS 里加一行。
+# 对不上就只装 (B)（原文保留 + 原提示）。新增版本在 KNOWN_BUILDS 里加一行。
 KNOWN_BUILDS = {
     0x6B069AB7: dict(ver="4.2.1.11", b_rva=0x22C928D,
                      ma_rva=0xFF030, malloc_rva=0x77A8A6C, cave_rva=0x77C1EE7),
@@ -191,7 +185,7 @@ def locate(pe):
     pool = strong or cand
     if len(pool) > 1:
         raise SystemExit("失败：特征命中 %d 处，无法唯一确定：\n%s\n"
-                         "        需要人工确认后把偏移写进工具的 MANUAL 表。"
+                         "        需要人工确认后再决定补哪一处。"
                          % (len(pool), "\n".join(
                              "          RVA 0x%X" % pe.off2rva(c["d_off"]) for c in pool)))
     c = pool[0]
@@ -216,7 +210,7 @@ def locate(pe):
         res["b_rva"] = pe.off2rva(c["b_off"])
         res["b_bytes"] = data[c["b_off"]:c["b_off"] + 7]
 
-    # 用 .pdata 反查函数边界（决定最终补丁点：函数入口）
+    # 用 .pdata 反查函数边界（识别并清理历史上打过的入口短路补丁）
     res["func_off"] = None
     try:
         pd = next(s for s in pe.sections if s["name"] == ".pdata")
@@ -272,9 +266,10 @@ def already_patched(pe, info):
 
 
 def build_patch(info, data, pe=None):
-    """返回 [(offset, new_bytes), ...]：
-    1) 清理早期试错留下的 E9/31C0 残留，恢复原版
-    2) 把撤回处理函数入口短路成 mov eax,1 ; ret
+    """返回 [(offset, new_bytes), ...]，按顺序叠加：
+    1) 把历史补丁留下的 E9 / 31 C0 / 入口 stub 还原成原版
+    2) (B)：mov [rsi+disp32],rax 改成 sub [rsi+disp32],rax
+    3) 拿到 build 参数时，把提示替换点挂到代码洞，给提示加后缀
     """
     steps = []
     j_off = info["jcc_off"]
@@ -285,7 +280,7 @@ def build_patch(info, data, pe=None):
     if data[d_off:d_off + 2] == OLD_TEST:
         steps.append((d_off, PATCH_TEST))
 
-    # 清理早期试错留下的入口短路补丁
+    # 清理历史补丁留下的入口短路
     off = info.get("func_off")
     if off is not None and data[off:off + len(FUNC_STUB)] == FUNC_STUB:
         steps.append((off, ENTRY_ORIG))
@@ -296,7 +291,7 @@ def build_patch(info, data, pe=None):
     if data[b_off:b_off + 3] == PATCH_B_MOV:
         steps.append((b_off, PATCH_B_SUB + data[b_off + 3:b_off + 7]))
 
-    # 前缀补丁：把 call 移动赋值 换成 call 代码洞（仅 KNOWN_BUILDS 里实测过的 build）
+    # 后缀补丁：把 call 移动赋值换成 call 代码洞（仅 KNOWN_BUILDS 里实测过的 build）
     b = suffix_build(pe, info) if pe is not None else None
     if b:
         cave = pe.rva2off(b["cave_rva"])
@@ -770,7 +765,8 @@ def main(argv=None):
         log("  备份: %s" % bak)
         exe = start_wechat(dll)
         log("  已重新打开微信: %s" % (exe or "（没找到 Weixin.exe，请手动打开）"))
-        log("\n已永久生效（直到微信更新覆盖 DLL）。测试：让对方撤回一条消息。")
+        log("\n已永久生效（直到微信更新覆盖 DLL）。测试：让对方撤回一条消息，"
+            "原文应当还在，提示后面多一句「已阻止」。")
         return
 
     do_mem = args.mem or (not args.disk and bool(running))
@@ -785,8 +781,8 @@ def main(argv=None):
             log("  pid %-6d 失败：%s" % (pid, why))
         log("  结果：成功 %d / 跳过 %d / 失败 %d" % (len(done), len(skipped), len(failed)))
         if done:
-            log("\n已生效。让对方撤回一条消息验证：原文应当还在、且不出现撤回提示。")
-            log("注意：内存补丁在微信重启后失效，重跑本工具即可（双击 bat）。")
+            log("\n已生效。让对方撤回一条消息验证：原文应当还在，提示后面多一句「已阻止」。")
+            log("注意：内存补丁在微信重启后失效，重跑本工具即可。")
         if failed:
             sys.exit(1)
 
@@ -803,7 +799,7 @@ def main(argv=None):
         log("\n已生效（永久，直到微信更新覆盖 DLL）。")
         log("备份: %s" % bak)
         log("还原: python \"%s\" --restore" % os.path.basename(__file__))
-        log("请启动微信测试：让对方撤回一条消息，原文应当还在、且不出现撤回提示。")
+        log("请启动微信测试：让对方撤回一条消息，原文应当还在，提示后面多一句「已阻止」。")
 
 
 if __name__ == "__main__":
