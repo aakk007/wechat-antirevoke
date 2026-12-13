@@ -12,7 +12,10 @@
 import ctypes
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -30,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wechat_antirevoke as core
 
 APP_NAME = "微信防撤回"
-VERSION = "v2.1"
+VERSION = "v2.2"
 TITLE = APP_NAME + " " + VERSION
 FONT = "Microsoft YaHei UI"
 
@@ -263,6 +266,46 @@ class IconButton(QAbstractButton):
             p.drawLine(QPointF(c.x() + 5, c.y() - 5), QPointF(c.x() - 5, c.y() + 5))
 
 
+def system_proxy():
+    """读 Windows 的代理设置；读不到就直连。国内几乎都要走这个。"""
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        if not winreg.QueryValueEx(key, "ProxyEnable")[0]:
+            return None
+        server = str(winreg.QueryValueEx(key, "ProxyServer")[0] or "")
+        if not server:
+            return None
+        if "=" in server:
+            parts = {}
+            for bit in server.split(";"):
+                if "=" in bit:
+                    k, v = bit.split("=", 1)
+                    parts[k.strip().lower()] = v.strip()
+            server = parts.get("https") or parts.get("http") or ""
+        if not server:
+            return None
+        if not server.lower().startswith("http"):
+            server = "http://" + server
+        return server
+    except Exception:
+        return None
+
+
+def open_url(url, timeout=15, ua="wechat-antirevoke"):
+    """urllib 请求，自动带上系统代理。"""
+    proxy = system_proxy()
+    handlers = []
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, headers={"User-Agent": ua,
+                                               "Accept": "application/vnd.github+json"})
+    return opener.open(req, timeout=timeout)
+
+
 def ver_key(s):
     """把 v2.1 / 2.1.0 变成可比较的 4 元组。"""
     out = []
@@ -277,11 +320,15 @@ class LinkLabel(QLabel):
     def __init__(self, text="", parent=None):
         super().__init__(text, parent)
         self._url = None
+        self._handler = None
         self.setCursor(Qt.PointingHandCursor)
         self.setStyleSheet("color: rgb(15,123,79);")
 
     def set_url(self, url):
         self._url = url
+
+    def set_handler(self, fn):
+        self._handler = fn
 
     def enterEvent(self, e):
         self.setStyleSheet("color: rgb(10,100,64);")
@@ -290,7 +337,9 @@ class LinkLabel(QLabel):
         self.setStyleSheet("color: rgb(15,123,79);")
 
     def mouseReleaseEvent(self, e):
-        if self._url:
+        if self._handler:
+            self._handler()
+        elif self._url:
             QDesktopServices.openUrl(QUrl(self._url))
 
 
@@ -573,6 +622,7 @@ class Bridge(QObject):
     done = Signal()
     fail = Signal(str)
     update = Signal(object)
+    downloaded = Signal(object)
 
 
 class App(QWidget):
@@ -602,7 +652,9 @@ class App(QWidget):
         self.bridge.done.connect(self.on_done)
         self.bridge.fail.connect(self.on_fail)
         self.bridge.update.connect(self.on_update)
+        self.bridge.downloaded.connect(self.on_downloaded)
         self._update_url = None
+        self._clean_old()
 
         self._build()
         self._scan()
@@ -1083,10 +1135,7 @@ class App(QWidget):
     def _check_update_worker(self, manual):
         info = None
         try:
-            req = urllib.request.Request(
-                UPDATE_API, headers={"User-Agent": "wechat-antirevoke",
-                                     "Accept": "application/vnd.github+json"})
-            with urllib.request.urlopen(req, timeout=8) as r:
+            with open_url(UPDATE_API, timeout=8) as r:
                 info = json.loads(r.read().decode("utf-8", "replace"))
         except Exception:
             info = None
@@ -1110,15 +1159,85 @@ class App(QWidget):
                     url = a.get("browser_download_url") or url
                     break
             self._update_url = url
-            self.lb_update.setText("v%s 已发布 · 下载" % tag.lstrip("vV"))
+            self.lb_update.setText("v%s 已发布 · 点这里更新" % tag.lstrip("vV"))
             self.lb_update.set_url(url)
+            self.lb_update.set_handler(self.download_update)
             self.lb_update.setVisible(True)
             if manual:
                 GlassDialog.note(self, "检查更新",
-                                 ["已经有 %s 了，点左下角那个链接下载。"
-                                  % tag.lstrip("vV")])
+                                 ["已经有 %s 了，点左下角那行字，"
+                                  "会下载并自动替换。" % tag.lstrip("vV")])
         elif manual:
             GlassDialog.note(self, "检查更新", ["已经是最新的 %s。" % VERSION])
+
+    # ---------------------------------------------------------------- 自更新
+    def _clean_old(self):
+        """上一次自我替换留下的 .old，能删就删。"""
+        exe = sys.executable
+        for p in (exe + ".old", exe + ".new"):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+    def download_update(self):
+        if not self._update_url:
+            return
+        self.lb_update.setText("正在下载新版…")
+        threading.Thread(target=self._download_worker,
+                         args=(self._update_url,), daemon=True).start()
+
+    def _download_worker(self, url):
+        tmp = os.path.join(tempfile.gettempdir(), "WeChatAntiRevoke-new.exe")
+        ok = False
+        try:
+            with open_url(url, timeout=120) as r, open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+            ok = os.path.getsize(tmp) > (2 << 20)
+        except Exception:
+            ok = False
+        self.bridge.downloaded.emit({"ok": ok, "path": tmp})
+
+    def on_downloaded(self, d):
+        if not d.get("ok"):
+            self.lb_update.setText("下载没成功 · 点这里重试")
+            return
+        if not getattr(sys, "frozen", False):
+            GlassDialog.note(self, "源码模式", ["源码跑的时候不替换自己，直接 git pull。"])
+            return
+        if not GlassDialog.ask(self, "更新到新版",
+                               ["新版已经下好了。",
+                                "点「立刻更新」，窗口会关掉、程序替换成新版、然后自己打开。"]):
+            self.lb_update.setText("已经下好 · 点这里更新")
+            return
+        self._swap_and_restart(d["path"])
+
+    def _swap_and_restart(self, new_path):
+        exe = sys.executable
+        old = exe + ".old"
+        try:
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(exe, old)          # 运行中也能改名
+        except Exception as e:
+            GlassDialog.note(self, "替换没成功",
+                             [str(e), "可以手动下载新版覆盖。"])
+            return
+        try:
+            shutil.copy2(new_path, exe)
+        except Exception as e:
+            try:
+                os.replace(old, exe)      # 回滚，保持能用
+            except Exception:
+                pass
+            GlassDialog.note(self, "替换没成功", ["已回滚，程序没变。", str(e)])
+            return
+        try:
+            subprocess.Popen([exe], close_fds=True)
+        except Exception:
+            pass
+        self.close()
 
     def details(self):
         if not self.info:
