@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wechat_antirevoke as core
 
 APP_NAME = "微信防撤回"
-VERSION = "v2.4"
+VERSION = "v2.5"
 TITLE = APP_NAME + " " + VERSION
 FONT = "Microsoft YaHei UI"
 
@@ -98,6 +98,16 @@ def rounded(rect, r):
     p = QPainterPath()
     p.addRoundedRect(rect, r, r)
     return p
+
+
+def softwrap(text):
+    r"""在 / \ . - 后面插零宽空格，长路径和 URL 也能换行，不会把弹窗撑宽。"""
+    out = []
+    for ch in str(text):
+        out.append(ch)
+        if ch in "/\\.-":
+            out.append("\u200b")
+    return "".join(out)
 
 
 def hairline(p, path, top=42, bottom=14):
@@ -540,8 +550,8 @@ class GlassDialog(QDialog):
         self.result_code = False
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(S5, S4 + 4, S5, S4 + 4)
-        lay.setSpacing(S3)
+        lay.setContentsMargins(S4, S3 + 2, S4, S3 + 2)
+        lay.setSpacing(S1 + 2)
 
         t = QLabel(title)
         ft = QFont(FONT)
@@ -552,7 +562,7 @@ class GlassDialog(QDialog):
         lay.addWidget(t)
 
         for ln in lines:
-            v = QLabel(ln)
+            v = QLabel(softwrap(ln))
             fv = QFont(FONT)
             fv.setPixelSize(FS_BODY)
             v.setFont(fv)
@@ -573,8 +583,14 @@ class GlassDialog(QDialog):
         btns.addWidget(okb)
         lay.addLayout(btns)
 
-        self.setFixedWidth(404)
+        # 尺寸受主窗约束：宽度留边，高度不超过主窗
+        pw = parent.width() if parent is not None else 640
+        ph = parent.height() if parent is not None else 480
+        self._cap_h = max(120, ph - 64)
+        self.setFixedWidth(max(300, min(400, pw - 96)))
         self.adjustSize()
+        if self.height() > self._cap_h:
+            self.setFixedHeight(self._cap_h)
 
     def _accept(self):
         self.result_code = True
@@ -590,7 +606,16 @@ class GlassDialog(QDialog):
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._center_on_parent()
         glassify(self, (255, 255, 255, 118))
+
+    def _center_on_parent(self):
+        p = self.parentWidget()
+        if p is None:
+            return
+        pc = p.frameGeometry().center()
+        g = self.frameGeometry()
+        self.move(pc.x() - g.width() // 2, pc.y() - g.height() // 2)
 
     def mousePressEvent(self, e):
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -1247,17 +1272,23 @@ class App(QWidget):
             b = core.suffix_build(self.pe, self.info)
         except Exception:
             b = None
-        lines = ["微信版本　%s" % core.dll_version(self.dll),
-                 "文件　%s" % self.dll,
-                 "补丁点　0x%X" % self.info["b_rva"]]
+        ver = core.dll_version(self.dll)
+        head = "微信版本　%s（%s）" % (ver, "已适配" if b else "只保留原文")
         if b:
-            lines.append("代码洞　0x%X（%s 已验证）" % (b["cave_rva"], b["ver"]))
-            lines.append("提示　原文保留，后面加「已阻止」")
+            lines = [head,
+                     "补丁点　0x%X　　代码洞　0x%X" % (self.info["b_rva"],
+                                                       b["cave_rva"]),
+                     "撤回提示　原文保留，提示后加「已阻止」"]
         else:
-            lines.append("提示　只保留原文，不加后缀（这个版本还没验证）")
-        bak = os.path.join(core.BACKUP_DIR,
-                           "Weixin.dll.%s.bak" % core.dll_version(self.dll))
-        lines.append("备份　%s" % ("有" if os.path.isfile(bak) else "没有"))
+            lines = [head,
+                     "补丁点　0x%X" % self.info["b_rva"],
+                     "撤回提示　原文保留，不加后缀"]
+        bak = os.path.join(core.BACKUP_DIR, "Weixin.dll.%s.bak" % ver)
+        lines.append("备份　%s" % ("有，可还原" if os.path.isfile(bak) else "没有"))
+        d = os.path.dirname(self.dll)
+        if len(d) > 46:
+            d = d[:14] + "…" + d[-28:]
+        lines.append("文件　" + d)
         GlassDialog.note(self, "补丁详情", lines)
 
     def about(self):
