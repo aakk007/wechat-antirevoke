@@ -1,86 +1,42 @@
 # -*- coding: utf-8 -*-
-"""生成 app.ico / app.png —— 微信绿底 + 双气泡 + 撤回箭头。
+"""app.ico / app.png —— 微信绿气泡 + 白斜杠。
 
-一眼看出跟微信有关；小尺寸只留"绿底 + 白气泡"两件事，斜箭头在大尺寸才看得清。
+不画圆角方块底板（模板化的"AI 应用图标"都长那样），直接画气泡本体；
+纯平涂两色，加一圈深绿描边，白底和深色任务栏上都立得住。
 """
-import math
 import os
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 
 OUT = os.path.dirname(os.path.abspath(__file__))
 S = 1024
-CY = S / 2.0
 
-TOP = (0x10, 0xB0, 0x60)
-BOT = (0x07, 0x8A, 0x47)
-ARROW = (0x0A, 0x8F, 0x4A)
-WHITE = (255, 255, 255)
-
-
-def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
-
+GREEN = (0x12, 0xB0, 0x5E, 255)
+EDGE = (0x0B, 0x8A, 0x49, 255)
+WHITE = (255, 255, 255, 255)
 
 img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-grad = Image.new("RGB", (S, S))
-gd = ImageDraw.Draw(grad)
-for y in range(S):
-    gd.line([(0, y), (S, y)], fill=lerp(TOP, BOT, (y / (S - 1)) ** 1.1))
+d = ImageDraw.Draw(img)
 
-mask = Image.new("L", (S, S), 0)
-ImageDraw.Draw(mask).rounded_rectangle([0, 0, S - 1, S - 1], radius=int(S * 0.225), fill=255)
-img.paste(grad, (0, 0), mask)
+x0, y0, x1, y1 = S * 0.075, S * 0.135, S * 0.925, S * 0.745
+r = int(S * 0.185)
+tail = [(S * 0.255, y1 - S * 0.02), (S * 0.175, S * 0.945), (S * 0.445, y1 - S * 0.02)]
 
-# 顶部柔光
-glow = Image.new("L", (S, S), 0)
-gr = ImageDraw.Draw(glow)
-for i in range(int(S * 0.4)):
-    gr.line([(0, i), (S, i)], fill=int(52 * (1 - i / (S * 0.4)) ** 2))
-glow = glow.filter(ImageFilter.GaussianBlur(S * 0.02))
-white = Image.new("RGBA", (S, S), WHITE + (255,))
-white.putalpha(glow)
-img.alpha_composite(Image.composite(white, Image.new("RGBA", (S, S), (0, 0, 0, 0)), mask))
+# 描边：先画大一号的深绿，再把亮绿盖上去
+pad = int(S * 0.016)
+d.rounded_rectangle([x0 - pad, y0 - pad, x1 + pad, y1 + pad], radius=r + pad, fill=EDGE)
+d.polygon([(tail[0][0] - pad, tail[0][1]), (tail[1][0], tail[1][1] + pad),
+           (tail[2][0] + pad, tail[2][1])], fill=EDGE)
 
-# 细亮边
-edge = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-ed = ImageDraw.Draw(edge)
-ed.rounded_rectangle([1, 1, S - 2, S - 2], radius=int(S * 0.223),
-                     outline=WHITE + (44,), width=6)
-ed.rounded_rectangle([6, 6, S - 7, S - 7], radius=int(S * 0.214),
-                     outline=WHITE + (70,), width=3)
-img.alpha_composite(edge)
+d.rounded_rectangle([x0, y0, x1, y1], radius=r, fill=GREEN)
+d.polygon(tail, fill=GREEN)
 
-# 后气泡：右上角，半透明白，做出"对话"的层次
-back = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-bd = ImageDraw.Draw(back)
-bd.rounded_rectangle([S * 0.505, S * 0.205, S * 0.855, S * 0.475],
-                     radius=int(S * 0.085), fill=WHITE + (128,))
-bd.polygon([(S * 0.760, S * 0.468), (S * 0.812, S * 0.560), (S * 0.690, S * 0.468)],
-           fill=WHITE + (128,))
-img.alpha_composite(back)
-
-# 前气泡：左下，实白
-front = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-fd = ImageDraw.Draw(front)
-fx0, fy0, fx1, fy1 = S * 0.175, S * 0.375, S * 0.665, S * 0.775
-fd.rounded_rectangle([fx0, fy0, fx1, fy1], radius=int(S * 0.105), fill=WHITE + (255,))
-fd.polygon([(S * 0.300, fy1 - S * 0.012),
-            (S * 0.245, S * 0.900),
-            (S * 0.420, fy1 - S * 0.012)], fill=WHITE + (255,))
-img.alpha_composite(front)
-
-# 气泡上一道斜杠：撤回被拦
-acx, acy = (fx0 + fx1) / 2.0, (fy0 + fy1) / 2.0
-half = S * 0.175
-w = int(S * 0.062)
-bar = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-sd = ImageDraw.Draw(bar)
-x0, y0 = acx - half, acy - half
-x1, y1 = acx + half, acy + half
-sd.line([(x0, y0), (x1, y1)], fill=ARROW + (255,), width=w)
-for cx, cy in ((x0, y0), (x1, y1)):
-    sd.ellipse([cx - w / 2, cy - w / 2, cx + w / 2, cy + w / 2], fill=ARROW + (255,))
-img.alpha_composite(bar)
+# 白斜杠：撤回被拦
+w = int(S * 0.078)
+sx0, sy0 = S * 0.318, S * 0.262
+sx1, sy1 = S * 0.682, S * 0.618
+d.line([(sx0, sy0), (sx1, sy1)], fill=WHITE, width=w)
+for cx, cy in ((sx0, sy0), (sx1, sy1)):
+    d.ellipse([cx - w / 2, cy - w / 2, cx + w / 2, cy + w / 2], fill=WHITE)
 
 img.resize((256, 256), Image.LANCZOS).save(
     os.path.join(OUT, "app.ico"), format="ICO",
@@ -88,8 +44,12 @@ img.resize((256, 256), Image.LANCZOS).save(
 img.resize((96, 96), Image.LANCZOS).save(os.path.join(OUT, "app.png"), format="PNG")
 img.resize((256, 256), Image.LANCZOS).save(os.path.join(OUT, "icon_preview.png"), format="PNG")
 
+# 小尺寸放大对比图，看 16px 还认不认得出
+strip = Image.new("RGB", (16 * 8 + 32 * 8 + 48 * 8 + 60, 48 * 8), (245, 246, 247))
+x = 10
+for px in (16, 32, 48):
+    t = img.resize((px, px), Image.LANCZOS).resize((px * 8, px * 8), Image.NEAREST)
+    strip.paste(t, (x, 10), t)
+    x += px * 8 + 10
+strip.save(os.path.join(OUT, "icon_small.png"), format="PNG")
 print("ico bytes:", os.path.getsize(os.path.join(OUT, "app.ico")))
-for px in (16, 24, 32, 48):
-    img.resize((px, px), Image.LANCZOS).save(
-        os.path.join(OUT, "icon_%d.png" % px), format="PNG")
-print("small previews written")
