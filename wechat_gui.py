@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 微信防撤回补丁 —— 界面（PySide6 / 液态玻璃）
 
@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wechat_antirevoke as core
 
 APP_NAME = "微信防撤回"
-VERSION = "v2.3"
+VERSION = "v2.4"
 TITLE = APP_NAME + " " + VERSION
 FONT = "Microsoft YaHei UI"
 
