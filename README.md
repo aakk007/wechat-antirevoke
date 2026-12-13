@@ -91,6 +91,17 @@
 - 写 `Program Files` 需要管理员：点按钮时会弹一次 UAC（点「是」），之后自动继续。打开工具本身不弹。
 - 界面用 PySide6（Qt），单文件 exe 约 38MB，启动要多等 1 秒解包；不再依赖 tkinter。
 
+### 更新
+
+仓库：<https://github.com/aakk007/wechat-antirevoke>　下载：<https://github.com/aakk007/wechat-antirevoke/releases/latest>
+
+启动 1 秒后会去 GitHub Releases 查一次版本号：
+
+- 有新版 → 左下角出现「**vX.Y 已发布 · 点这里更新**」，点它下载 → 弹「立刻更新」→
+  旧 exe 改名成 `.old` → 新版落到原路径 → 自己重开。任何一步失败都会回滚，不会留下半截文件。
+- 已经最新 / 连不上 → 不打扰；右键菜单里也有「检查更新」可以手点。
+- 请求会读 Windows 的代理设置（国内基本都要挂代理），读不到就直连。
+
 命令行版（`wechat_antirevoke.py` 里的 CLI，打包好的 exe 是纯 GUI）：
 
 ```bat
@@ -158,7 +169,7 @@ python wechat_antirevoke.py --check
 ```
 WeChat Tools\
 ├── 微信防撤回.exe          GUI，双击即用（不依赖 Python，图标已嵌入，约 38MB）
-├── wechat_gui.py           GUI 源码（v2.0：PySide6 液态玻璃三层界面）
+├── wechat_gui.py           GUI 源码（v2.2：PySide6 液态玻璃三层界面 + 自带更新）
 ├── make_icon.py            生成 app.ico / app.png（Pillow 超采样绘制）
 ├── app.ico                 应用图标（玻璃底 + 白气泡 + 对勾，7 尺寸 16-256）
 ├── app.png                 标题栏小图标（96px）
