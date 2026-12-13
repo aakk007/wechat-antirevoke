@@ -22,8 +22,9 @@ import traceback
 import urllib.request
 from ctypes import wintypes
 
-from PySide6.QtCore import (Property, QEasingCurve, QObject, QPoint, QPointF,
-                            QPropertyAnimation, QRectF, Qt, QTimer, QUrl, Signal)
+from PySide6.QtCore import (Property, QEasingCurve, QEvent, QObject, QPoint,
+                            QPointF, QPropertyAnimation, QRectF, Qt, QTimer, QUrl,
+                            Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QIcon,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog,
@@ -33,13 +34,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wechat_antirevoke as core
 
 APP_NAME = "微信防撤回"
-VERSION = "v2.6"
+VERSION = "v2.7"
 TITLE = APP_NAME + " " + VERSION
 FONT = "Microsoft YaHei UI"
 
 # 更新源：GitHub Releases（tag 形如 v2.2，资产名任意）
 UPDATE_REPO = "aakk007/wechat-antirevoke"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
+REPO_PAGE = "https://github.com/%s" % UPDATE_REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % UPDATE_REPO
 
 S1, S2, S3, S4, S5 = 4, 8, 12, 16, 24
@@ -271,6 +273,12 @@ class IconButton(QAbstractButton):
         c = r.center()
         if self.kind == "min":
             p.drawLine(QPointF(c.x() - 5.5, c.y() + 0.5), QPointF(c.x() + 5.5, c.y() + 0.5))
+        elif self.kind == "more":
+            p.setBrush(QPen(QColor(INK2.red(), INK2.green(), INK2.blue(),
+                                   int(160 + 80 * self._hover)), 1).color())
+            p.setPen(Qt.NoPen)
+            for dx in (-4.5, 0, 4.5):
+                p.drawEllipse(QPointF(c.x() + dx, c.y()), 1.3, 1.3)
         else:
             p.drawLine(QPointF(c.x() - 5, c.y() - 5), QPointF(c.x() + 5, c.y() + 5))
             p.drawLine(QPointF(c.x() + 5, c.y() - 5), QPointF(c.x() - 5, c.y() + 5))
@@ -592,6 +600,13 @@ class GlassDialog(QDialog):
         if self.height() > self._cap_h:
             self.setFixedHeight(self._cap_h)
 
+    def add_extra(self, widget):
+        """在按钮行上面插一个额外控件（链接之类）。"""
+        lay = self.layout()
+        btn_row = lay.itemAt(lay.count() - 1).layout()
+        lay.insertWidget(lay.count() - 1, widget)
+        btn_row.setContentsMargins(0, 0, 0, 0)
+
     def _accept(self):
         self.result_code = True
         self.accept()
@@ -726,6 +741,10 @@ class App(QWidget):
         self.lb_ver.setStyleSheet("color: rgb(170,176,184);")
         head.addWidget(self.lb_ver)
         head.addSpacing(S1)
+        self.b_more = IconButton("more")
+        self.b_more.setToolTip("更多")
+        self.b_more.clicked.connect(self._menu_from_button)
+        head.addWidget(self.b_more)
         self.b_min = IconButton("min")
         self.b_min.clicked.connect(self.showMinimized)
         head.addWidget(self.b_min)
@@ -783,13 +802,20 @@ class App(QWidget):
         self.lb_support.setFont(fs)
         self.lb_support.setStyleSheet("color: rgb(170,176,184);")
         bar.addWidget(self.lb_support)
-        self.lb_update = LinkLabel("")
         fu = QFont(FONT)
         fu.setPixelSize(FS_HINT)
-        self.lb_update.setFont(fu)
-        self.lb_update.setVisible(False)
         bar.addSpacing(S3)
+        self.lb_update = LinkLabel("检查更新")
+        self.lb_update.setFont(fu)
+        self.lb_update.set_url(RELEASES_PAGE)
+        self.lb_update.set_handler(lambda: self._check_update(True))
         bar.addWidget(self.lb_update)
+        self.lb_repo = LinkLabel("GitHub")
+        self.lb_repo.setFont(fu)
+        self.lb_repo.set_url(RELEASES_PAGE)
+        bar.addSpacing(S2)
+        bar.addWidget(self.lb_repo)
+        self.lb_repo.setToolTip(REPO_PAGE)
         bar.addStretch(1)
         self.btn_detail = GlassButton("详情", pad=13, ghost=True)
         self.btn_detail.clicked.connect(self.details)
@@ -804,6 +830,8 @@ class App(QWidget):
 
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self.context_menu)
+        for w in self.findChildren(QWidget):
+            w.installEventFilter(self)
 
         names = "、".join(b["ver"] for b in
                          sorted(core.KNOWN_BUILDS.values(), key=lambda x: x["ver"]))
@@ -846,7 +874,20 @@ class App(QWidget):
         self._drag = None
 
     # ---------------------------------------------------------------- 右键
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.ContextMenu:
+            self.open_menu(ev.globalPos())
+            return True
+        return super().eventFilter(obj, ev)
+
     def context_menu(self, pos):
+        self.open_menu(self.mapToGlobal(pos))
+
+    def _menu_from_button(self):
+        b = self.b_more
+        self.open_menu(b.mapToGlobal(QPoint(b.width() - 6, b.height() + 2)))
+
+    def open_menu(self, global_pos):
         m = QMenu(self)
         m.setAttribute(Qt.WA_TranslucentBackground)
         m.setStyleSheet("""
@@ -871,10 +912,11 @@ class App(QWidget):
         m.addAction("从备份还原", self.restore_permanent)
         m.addSeparator()
         m.addAction("检查更新", lambda: self._check_update(True))
+        m.addAction("打开 GitHub 页面", lambda: QDesktopServices.openUrl(QUrl(REPO_PAGE)))
         m.addAction("关于", self.about)
         m.aboutToShow.connect(
             lambda: QTimer.singleShot(0, lambda: glassify(m, (252, 253, 254, 130))))
-        m.exec(self.mapToGlobal(pos))
+        m.exec(global_pos)
 
     # ---------------------------------------------------------------- 扫描
     def _scan(self):
@@ -1166,13 +1208,20 @@ class App(QWidget):
             info = None
         self.bridge.update.emit({"info": info, "manual": manual})
 
+    def _reset_update_link(self):
+        self._update_url = None
+        self.lb_update.setText("检查更新")
+        self.lb_update.set_url(RELEASES_PAGE)
+        self.lb_update.set_handler(lambda: self._check_update(True))
+
     def on_update(self, d):
         info, manual = d.get("info"), d.get("manual")
         if not info:
+            self._reset_update_link()
             if manual:
                 GlassDialog.note(self, "检查更新",
                                  ["连不上 GitHub，过一会儿再试。",
-                                  "也可以直接开 " + RELEASES_PAGE])
+                                  "也可以直接开 " + REPO_PAGE])
             return
         tag = str(info.get("tag_name") or "").strip()
         if not tag:
@@ -1190,10 +1239,13 @@ class App(QWidget):
             self.lb_update.setVisible(True)
             if manual:
                 GlassDialog.note(self, "检查更新",
-                                 ["已经有 %s 了，点左下角那行字，"
-                                  "会下载并自动替换。" % tag.lstrip("vV")])
-        elif manual:
-            GlassDialog.note(self, "检查更新", ["已经是最新的 %s。" % VERSION])
+                                 ["已经有 %s 了，点左下角「v%s 已发布 · 点这里更新」，"
+                                  "会下载并自动替换。"
+                                  % (tag.lstrip("vV"), tag.lstrip("vV"))])
+        else:
+            self._reset_update_link()
+            if manual:
+                GlassDialog.note(self, "检查更新", ["已经是最新的 %s。" % VERSION])
 
     # ---------------------------------------------------------------- 自更新
     def _clean_old(self):
@@ -1294,10 +1346,19 @@ class App(QWidget):
     def about(self):
         names = "、".join(b["ver"] for b in
                          sorted(core.KNOWN_BUILDS.values(), key=lambda x: x["ver"]))
-        GlassDialog.note(self, APP_NAME + " " + VERSION,
-                         ["对方撤回消息时，原文留在聊天记录里，",
-                          "撤回提示后面多一句「已阻止」。",
-                          "现在适配 " + names + "。"])
+        d = GlassDialog(APP_NAME + " " + VERSION,
+                        ["对方撤回消息时，原文留在聊天记录里，",
+                         "撤回提示后面多一句「已阻止」。",
+                         "现在适配 " + names + "。",
+                         "仓库：", REPO_PAGE,
+                         "新版：", RELEASES_PAGE], self)
+        lnk = LinkLabel("打开 GitHub 页面")
+        fl = QFont(FONT)
+        fl.setPixelSize(FS_BODY)
+        lnk.setFont(fl)
+        lnk.set_url(REPO_PAGE)
+        d.add_extra(lnk)
+        d.exec()
 
 
 # ------------------------------------------------------------------ 入口
