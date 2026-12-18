@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wechat_antirevoke as core
 
 APP_NAME = "微信防撤回"
-VERSION = "v2.13"
+VERSION = "v2.14"
 TITLE = APP_NAME + " " + VERSION
 FONT = "Microsoft YaHei UI"
 
