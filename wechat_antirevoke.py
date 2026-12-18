@@ -82,10 +82,11 @@ PATCH_B_MOV = b"\x48\x89\x86"                # mov [rsi+disp32], rax （原版�
 PATCH_B_SUB = b"\x48\x29\x86"                # sub [rsi+disp32], rax （补丁：长度自减为 0）
 B_ORIG_TAIL = b"\x48\x02\x00\x00"            # (B) 那条 mov 的 disp32，各 build 一致
 # 撤回提示模式
-#   True（默认）提示：只挂后缀桩，提示后面加「已阻止」。(B) 那条 mov 保持原版 ——
-#                  微信靠 newmsgid 把提示放回被撤回那条的位置，动了它就一定错位。
-#   False        静默：撤回处理函数入口短路成 mov eax,1; ret，原文保留、不插提示。
-TIP_MODE = True
+#   False（默认）静默：撤回处理函数入口短路成 mov eax,1; ret —— 原文全留、不插提示，
+#                  聊天看着像没撤回。
+#   True          提示：挂后缀桩，提示带「已阻止」。微信靠 newmsgid 先把原消息找出来删掉、
+#                  再在原位放提示，所以开了它就必然丢原文；不写 id 又会掉到列表末尾。
+TIP_MODE = False
 # ---------------------------------------------------------------- 后缀补丁
 # 目标：把「"XXX" 撤回了一条消息」变成「"XXX" 撤回了一条消息 已阻止」。
 # 做法：只改磁盘 DLL，把提示替换点那条 call（移动赋值）改成 call 代码洞；
@@ -140,6 +141,9 @@ SC_CALL_MOVE   = 0x7A
 assert len(SC_TEMPLATE) == 141
 assert all(SC_TEMPLATE[o] == 0xE8 for o in (SC_CALL_MALLOC, SC_CALL_MOVE))
 STUB_HEAD = SC_TEMPLATE[:11]   # 桩开头 11 字节，用来认出「上次自己写进去的那段」
+B_TRAMP = (b"\x48\x89\x86" + B_ORIG_TAIL      # mov [rsi+0x248], rax
+           + b"\x48\xFF\x86" + B_ORIG_TAIL    # inc qword [rsi+0x248]  -> 对不上任何消息，原文不被删
+           + b"\xE9\x00\x00\x00\x00")         # jmp 回原指令后面
 PROC_NAMES = ("Weixin.exe",)
 
 
@@ -289,6 +293,21 @@ def b_orig():
     return PATCH_B_MOV + B_ORIG_TAIL
 
 
+def b_tramp(b):
+    """(B) 跳板：照常写 newmsgid，再 +1 —— 排序留在原位附近，但查不到那条消息，原文不被删。"""
+    code = bytearray(B_TRAMP)
+    at = b["cave_rva"] + len(SC_TEMPLATE) + len(code) - 5
+    rel = (b["b_rva"] + 7 - (at + 5)) & 0xFFFFFFFF
+    code[-4:] = struct.pack("<I", rel)
+    return bytes(code)
+
+
+def b_jump(b):
+    """(B) 那 7 个字节：跳去跳板 + 两个 nop。"""
+    rel = (b["cave_rva"] + len(SC_TEMPLATE) - (b["b_rva"] + 5)) & 0xFFFFFFFF
+    return b"\xE9" + struct.pack("<I", rel) + b"\x90\x90"
+
+
 def call_ma(b):
     """hook 点原本那条 call —— 移动赋值。"""
     rel = (b["ma_rva"] - (b["b_rva"] + HOOK_DELTA + 5)) & 0xFFFFFFFF
@@ -309,10 +328,13 @@ def already_patched(pe, info):
     b = suffix_build(pe, info)
     if not b:
         return pe.data[b_off:b_off + 3] == PATCH_B_SUB   # 未知 build 只装 (B)
-    if pe.data[b_off:b_off + 7] != PATCH_B_SUB + B_ORIG_TAIL:
+    if pe.data[b_off:b_off + 7] != b_jump(b):
         return False
     cave = pe.rva2off(b["cave_rva"])
     if not cave:
+        return False
+    tramp_off = cave + len(SC_TEMPLATE)
+    if pe.data[tramp_off:tramp_off + len(B_TRAMP)] != b_tramp(b):
         return False
     hook = b_off + HOOK_DELTA
     blob = suffix_blob(b)
@@ -383,18 +405,20 @@ def build_patch(info, data, pe=None):
         raise SystemExit("失败：后缀 hook 点 0x%X 已不是预期的 call，停止写入。"
                          % (info["b_rva"] + HOOK_DELTA))
 
-    # 代码洞只放后缀桩
+    # 代码洞：后缀桩 + (B) 跳板
     if data[cave:cave + len(blob)] != blob:
         legacy = data[cave:cave + len(STUB_HEAD)] == STUB_HEAD
         if not (ours or legacy) and set(data[cave:cave + len(blob)]) - {0xCC, 0x00}:
             raise SystemExit("失败：代码洞 RVA 0x%X 已被占用，不能写后缀补丁。"
                              % b["cave_rva"])
         steps.append((cave, blob))
-    # (B) 改成 sub：不写 newmsgid，微信就找不到原来那条，也就不会删掉它 ——
-    # 原文保住了，代价是提示只能作为新条目追加到列表末尾。
-    patch_b = PATCH_B_SUB + B_ORIG_TAIL
-    if data[b_off:b_off + 7] != patch_b:
-        steps.append((b_off, patch_b))
+    tramp_off = cave + len(SC_TEMPLATE)
+    tramp = b_tramp(b)
+    if data[tramp_off:tramp_off + len(tramp)] != tramp:
+        steps.append((tramp_off, tramp))
+    # (B)：走跳板 —— 照常写 newmsgid 再 +1，位置留在原处附近，但查不到那条消息，原文不被删
+    if data[b_off:b_off + 7] != b_jump(b):
+        steps.append((b_off, b_jump(b)))
     if data[hook:hook + 5] != hook_bytes:
         steps.append((hook, hook_bytes))
     return steps
@@ -611,9 +635,10 @@ def patch_mem(info, log):
                 hook_off = info["b_rva"] + HOOK_DELTA
                 plan = [
                     (base + b["cave_rva"], suffix_blob(b)),
+                    (base + b["cave_rva"] + len(SC_TEMPLATE), b_tramp(b)),
                     (base + hook_off, b"\xE8" + struct.pack(
                         "<I", (b["cave_rva"] - (hook_off + 5)) & 0xFFFFFFFF)),
-                    (addr, PATCH_B_SUB + B_ORIG_TAIL),
+                    (addr, b_jump(b)),
                 ]
             else:
                 cur = mem_read(h, addr, 3)
@@ -685,7 +710,7 @@ def patch_disk(info, pe, path, log, force=False):
         raise SystemExit("写盘失败：%s\n        （八成是微信还在运行占用着 DLL，先完全退出微信再试）" % e)
 
     # 回读校验
-    expect = (PATCH_B_SUB if TIP_MODE else PATCH_B_MOV) + B_ORIG_TAIL
+    expect = b_jump(build_params(info)) if TIP_MODE and build_params(info) else (PATCH_B_SUB if TIP_MODE else PATCH_B_MOV) + B_ORIG_TAIL
     with open(path, "rb") as f:
         f.seek(info["b_off"])
         back = f.read(len(expect))
