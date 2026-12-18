@@ -82,11 +82,10 @@ PATCH_B_MOV = b"\x48\x89\x86"                # mov [rsi+disp32], rax （原版�
 PATCH_B_SUB = b"\x48\x29\x86"                # sub [rsi+disp32], rax （补丁：长度自减为 0）
 B_ORIG_TAIL = b"\x48\x02\x00\x00"            # (B) 那条 mov 的 disp32，各 build 一致
 # 撤回提示模式
-#   False（默认）静默：撤回处理函数入口短路成 mov eax,1; ret。原文保留，提示不插入，
-#                  也就不会出现「提示跑到别人消息下面」。
-#   True          提示：替换点挂后缀桩，提示带「已阻止」。代价是提示成为独立条目，
-#                  排在会话列表末尾（微信按 newmsgid 定位条目，id 一改就找不到了）。
-TIP_MODE = False
+#   True（默认）提示：只挂后缀桩，提示后面加「已阻止」。(B) 那条 mov 保持原版 ——
+#                  微信靠 newmsgid 把提示放回被撤回那条的位置，动了它就一定错位。
+#   False        静默：撤回处理函数入口短路成 mov eax,1; ret，原文保留、不插提示。
+TIP_MODE = True
 # ---------------------------------------------------------------- 后缀补丁
 # 目标：把「"XXX" 撤回了一条消息」变成「"XXX" 撤回了一条消息 已阻止」。
 # 做法：只改磁盘 DLL，把提示替换点那条 call（移动赋值）改成 call 代码洞；
@@ -110,18 +109,12 @@ SC_TEMPLATE = bytes.fromhex(
     "5356574154415541564883EC48FC"
     "4989CD"            # mov r13, rcx            目标串
     "4989D4"            # mov r12, rdx            源串（撤回提示）
-    "498B5C2418"        # mov rbx, [r12+0x18]     源串长度，不是 capacity
-    "4C89E6"            # mov rsi, r12
-    "4883FB10"          # cmp rbx, 0x10
-    "7204"              # jb  +4                  长度 < 16 -> 内联缓冲
-    "498B3424"          # mov rsi, [r12]          堆缓冲
-    "803EE4"            # cmp byte [rsi], 0xE4    「你」= E4 BD A0
-    "750C"              # jne 拼后缀
-    "807E01BD"          # cmp byte [rsi+1], 0xBD
-    "7506"              # jne 拼后缀
-    "807E02A0"          # cmp byte [rsi+2], 0xA0
-    "7452"              # je  自己撤回 -> 原样搬
-    "488D4B0B"          # lea rcx, [rbx+0xB]      长度 + 「 已阻止」10 字节
+    "488B5A10"          # mov rbx, [rdx+0x10]     源串长度（size，不是 capacity）
+    "4889D6"            # mov rsi, rdx
+    "48837A1810"        # cmp qword [rdx+0x18], 0x10
+    "7203"              # jb  +3                  长度 < 16 -> 内联缓冲
+    "488B32"            # mov rsi, [rdx]          堆缓冲
+    "488D4B10"          # lea rcx, [rbx+0x10]     长度 + 「 已阻止」10 字节
     "E800000000"        # call malloc             <- SC_CALL_MALLOC
     "4989C6"            # mov r14, rax
     "4889C7"            # mov rdi, rax
@@ -132,26 +125,19 @@ SC_TEMPLATE = bytes.fromhex(
     "6641C7441E08ADA2"          # mov word [r14+rbx+8], "止"
     "488D430A"                  # lea rax, [rbx+0xA]   新长度
     "4C893424"                  # mov [rsp], r14
-    "4889442410"                # mov [rsp+0x10], rax  容量
-    "4889442418"                # mov [rsp+0x18], rax  长度
     "48C744240800000000"        # mov qword [rsp+8], 0
+    "4889442410"                # mov [rsp+0x10], rax  size
+    "4889442418"                # mov [rsp+0x18], rax  capacity
     "4C89E9"                    # mov rcx, r13
     "4889E2"                    # mov rdx, rsp
     "E800000000"                # call 移动赋值        <- SC_CALL_MOVE
-    "EB0B"                      # jmp 收尾
-    "4C89E9"                    # 自己撤回：mov rcx, r13
-    "4C89E2"                    # mov rdx, r12
-    "E800000000"                # call 移动赋值        <- SC_CALL_MOVE_SELF
     "4883C448"                  # add rsp, 0x48
     "415E415D415C5F5E5BC3")     # pop r14,r13,r12,rdi,rsi,rbx ; ret
-SC_CALL_MALLOC    = 0x3B      # 三条 call 的 E8 在模板里的偏移
-SC_CALL_MOVE      = 0x82
-SC_CALL_MOVE_SELF = 0x8F
-assert len(SC_TEMPLATE) == 162
-assert all(SC_TEMPLATE[o] == 0xE8 for o in (SC_CALL_MALLOC, SC_CALL_MOVE, SC_CALL_MOVE_SELF))
-B_TRAMP_DELTA = len(SC_TEMPLATE)      # 后缀桩之后紧接着放 (B) 跳板
-B_ZERO_CODE = bytes.fromhex("31C048898648020000")   # xor eax,eax ; mov [rsi+0x248],rax
-
+SC_CALL_MALLOC = 0x29         # 两条 call 的 E8 在模板里的偏移
+SC_CALL_MOVE   = 0x70
+assert len(SC_TEMPLATE) == 131
+assert all(SC_TEMPLATE[o] == 0xE8 for o in (SC_CALL_MALLOC, SC_CALL_MOVE))
+STUB_HEAD = SC_TEMPLATE[:11]   # 桩开头 11 字节，用来认出「上次自己写进去的那段」
 PROC_NAMES = ("Weixin.exe",)
 
 
@@ -287,27 +273,13 @@ def b_patched(cur):
 
 
 def suffix_blob(b):
-    """按 build 参数生成代码洞字节：malloc 与两条移动赋值 call 的 rel32 现算。"""
+    """按 build 参数生成代码洞字节：malloc 与移动赋值两条 call 的 rel32 现算。"""
     blob = bytearray(SC_TEMPLATE)
     for at, target in ((SC_CALL_MALLOC, b["malloc_rva"]),
-                       (SC_CALL_MOVE, b["ma_rva"]),
-                       (SC_CALL_MOVE_SELF, b["ma_rva"])):
+                       (SC_CALL_MOVE, b["ma_rva"])):
         rel = (target - (b["cave_rva"] + at + 5)) & 0xFFFFFFFF
         blob[at + 1:at + 5] = struct.pack("<I", rel)
     return bytes(blob)
-
-
-def b_tramp(b):
-    """(B) 跳板：长度字段写 0，再跳回原指令后面。写 0 而不是让它自减成负数。"""
-    at = b["cave_rva"] + B_TRAMP_DELTA + len(B_ZERO_CODE)
-    rel = (b["b_rva"] + 7 - (at + 5)) & 0xFFFFFFFF
-    return B_ZERO_CODE + b"\xE9" + struct.pack("<I", rel)
-
-
-def b_jump(b):
-    """(B) 那 7 个字节：跳跳板 + 两个 nop。"""
-    rel = (b["cave_rva"] + B_TRAMP_DELTA - (b["b_rva"] + 5)) & 0xFFFFFFFF
-    return b"\xE9" + struct.pack("<I", rel) + b"\x90\x90"
 
 
 def b_orig():
@@ -335,12 +307,7 @@ def already_patched(pe, info):
     b = suffix_build(pe, info)
     if not b:
         return pe.data[b_off:b_off + 3] == PATCH_B_SUB   # 未知 build 只装 (B)
-    tramp_rva = b["cave_rva"] + B_TRAMP_DELTA
-    tramp = pe.rva2off(tramp_rva)
-    tramp_bytes = b_tramp(b)
-    if (pe.data[b_off:b_off + 1] != b"\xE9" or tramp is None
-            or info["b_rva"] + 5 + struct.unpack_from("<i", pe.data, b_off + 1)[0] != tramp_rva
-            or pe.data[tramp:tramp + len(tramp_bytes)] != tramp_bytes):
+    if pe.data[b_off:b_off + 7] != b_orig():
         return False
     cave = pe.rva2off(b["cave_rva"])
     if not cave:
@@ -358,7 +325,8 @@ def build_patch(info, data, pe=None):
     默认（静默）：(B) 还原成原版 mov，撤回处理函数入口短路成一条 ret。
     原文保留、提示不插入，也就不存在「提示对不上原文位置」。
 
-    提示模式：替换点挂后缀桩，提示带「已阻止」，代价是提示成为独立条目排在列表末尾。
+    提示模式（默认）：替换点挂后缀桩，提示带「已阻止」。(B) 保持原版 ——
+    微信靠 newmsgid 把提示放回被撤回那条的位置，动了它就一定错位。
     """
     steps = []
     j_off = info["jcc_off"]
@@ -394,7 +362,7 @@ def build_patch(info, data, pe=None):
         steps.append((func_off, ENTRY_ORIG))
 
     if not b:
-        # 未知 build：没有桩地址，只把 mov 改成 sub（长度自减，正文不被覆盖）
+        # 未知 build：没有桩地址，只装 (B)（长度自减，正文不被覆盖，提示不带后缀）
         if data[b_off:b_off + 3] == PATCH_B_MOV:
             steps.append((b_off, PATCH_B_SUB + data[b_off + 3:b_off + 7]))
         return steps
@@ -404,8 +372,6 @@ def build_patch(info, data, pe=None):
         raise SystemExit("失败：代码洞 RVA 0x%X 不在文件里。" % b["cave_rva"])
     hook = b_off + HOOK_DELTA
     blob = suffix_blob(b)
-    tramp = b_tramp(b)
-    tramp_off = cave + B_TRAMP_DELTA
     hook_bytes = b"\xE8" + struct.pack(
         "<I", (b["cave_rva"] - (b["b_rva"] + HOOK_DELTA + 5)) & 0xFFFFFFFF)
 
@@ -420,20 +386,16 @@ def build_patch(info, data, pe=None):
         raise SystemExit("失败：后缀 hook 点 0x%X 已不是预期的 call，停止写入。"
                          % (info["b_rva"] + HOOK_DELTA))
 
-    # 代码洞：前半段后缀桩，后半段 (B) 跳板
+    # 代码洞只放后缀桩
     if data[cave:cave + len(blob)] != blob:
-        if not ours and set(data[cave:cave + len(blob)]) - {0xCC, 0x00}:
+        legacy = data[cave:cave + len(STUB_HEAD)] == STUB_HEAD
+        if not (ours or legacy) and set(data[cave:cave + len(blob)]) - {0xCC, 0x00}:
             raise SystemExit("失败：代码洞 RVA 0x%X 已被占用，不能写后缀补丁。"
                              % b["cave_rva"])
         steps.append((cave, blob))
-    if data[tramp_off:tramp_off + len(tramp)] != tramp:
-        if set(data[tramp_off:tramp_off + len(tramp)]) - {0xCC, 0x00}:
-            raise SystemExit("失败：代码洞后半段（(B) 跳板）被别的补丁占了。")
-        steps.append((tramp_off, tramp))
-
-    # (B)：改成跳跳板，由跳板把长度字段写 0
-    if data[b_off:b_off + 7] != b_jump(b):
-        steps.append((b_off, b_jump(b)))
+    # (B) 必须留在原版：newmsgid 一改，提示就找不到原来那条，必然错位
+    if data[b_off:b_off + 7] != b_orig():
+        steps.append((b_off, b_orig()))
     if data[hook:hook + 5] != hook_bytes:
         steps.append((hook, hook_bytes))
     return steps
@@ -650,10 +612,9 @@ def patch_mem(info, log):
                 hook_off = info["b_rva"] + HOOK_DELTA
                 plan = [
                     (base + b["cave_rva"], suffix_blob(b)),
-                    (base + b["cave_rva"] + B_TRAMP_DELTA, b_tramp(b)),
                     (base + hook_off, b"\xE8" + struct.pack(
                         "<I", (b["cave_rva"] - (hook_off + 5)) & 0xFFFFFFFF)),
-                    (addr, b_jump(b)),
+                    (addr, b_orig()),
                 ]
             else:
                 cur = mem_read(h, addr, 3)
@@ -725,10 +686,7 @@ def patch_disk(info, pe, path, log, force=False):
         raise SystemExit("写盘失败：%s\n        （八成是微信还在运行占用着 DLL，先完全退出微信再试）" % e)
 
     # 回读校验
-    if not TIP_MODE:
-        expect = b_orig()
-    else:
-        expect = b_jump(build_params(info)) if build_params(info) else PATCH_B_SUB
+    expect = b_orig() if build_params(info) else PATCH_B_SUB
     with open(path, "rb") as f:
         f.seek(info["b_off"])
         back = f.read(len(expect))
@@ -915,7 +873,7 @@ def main(argv=None):
     log("  ImageBase 0x%X  TimeDateStamp 0x%08X  DllCharacteristics 0x%X"
         % (info["image_base"], info["timedate"], info["dll_char"]))
 
-    log("补丁模式: %s" % ("提示（带「已阻止」，提示独立成条排在末尾）" if TIP_MODE
+    log("补丁模式: %s" % ("提示（原位，带「已阻止」）" if TIP_MODE
                          else "静默（原文保留，不插入撤回提示）"))
     patched_on_disk = already_patched(pe, info)
     log("盘上状态: %s" % ("已打补丁" if patched_on_disk else "原版"))

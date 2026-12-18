@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wechat_antirevoke as core
 
 APP_NAME = "微信防撤回"
-VERSION = "v2.9"
+VERSION = "v2.10"
 TITLE = APP_NAME + " " + VERSION
 FONT = "Microsoft YaHei UI"
 
@@ -1333,7 +1333,7 @@ class App(QWidget):
             lines = [head,
                      "补丁点　0x%X　　代码洞　0x%X" % (self.info["b_rva"],
                                                        b["cave_rva"]),
-                     "撤回提示　原文保留，提示后加「已阻止」（独立成条，排在末尾）"]
+                     "撤回提示　带「已阻止」，位置和原文都不动"]
         else:
             lines = [head,
                      "补丁点　0x%X" % self.info["b_rva"],
@@ -1348,7 +1348,7 @@ class App(QWidget):
 
     def about(self):
         names = core.support_range()
-        tip = ("撤回提示后面多一句「已阻止」。" if core.TIP_MODE
+        tip = ("撤回提示后面多一句「已阻止」，位置不变。" if core.TIP_MODE
                else "不插入撤回提示，聊天看着像没撤回。")
         d = GlassDialog(APP_NAME + " " + VERSION,
                         ["对方撤回消息时，原文留在聊天记录里，",
