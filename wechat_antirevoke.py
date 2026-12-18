@@ -346,15 +346,10 @@ def build_patch(info, data, pe=None):
     hook = b_off + HOOK_DELTA
     func_off = info.get("func_off")
 
-    # 先把历史补丁回滚干净：(B) 回原版 mov、hook 回原来的 call
-    if data[b_off:b_off + 7] != b_orig() and (
-            data[b_off:b_off + 3] in (PATCH_B_MOV, PATCH_B_SUB)
-            or data[b_off:b_off + 1] == b"\xE9"):
-        steps.append((b_off, b_orig()))
-    if b and data[hook:hook + 1] == b"\xE8" and data[hook:hook + 5] != call_ma(b):
-        steps.append((hook, call_ma(b)))
-
+    # 静默模式：(B) 回原版 mov，撤回处理函数入口短路
     if not TIP_MODE:
+        if data[b_off:b_off + 7] != b_orig():
+            steps.append((b_off, b_orig()))
         if func_off is not None and data[func_off:func_off + len(FUNC_STUB)] != FUNC_STUB:
             steps.append((func_off, FUNC_STUB))
         return steps
