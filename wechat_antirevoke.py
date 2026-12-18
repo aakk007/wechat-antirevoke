@@ -80,6 +80,13 @@ FUNC_STUB = b"\xB8\x01\x00\x00\x00\xC3"
 ENTRY_ORIG = bytes.fromhex("554157415641")      # 原函数入口字节
 PATCH_B_MOV = b"\x48\x89\x86"                # mov [rsi+disp32], rax （原版）
 PATCH_B_SUB = b"\x48\x29\x86"                # sub [rsi+disp32], rax （补丁：长度自减为 0）
+B_ORIG_TAIL = b"\x48\x02\x00\x00"            # (B) 那条 mov 的 disp32，各 build 一致
+# 撤回提示模式
+#   False（默认）静默：撤回处理函数入口短路成 mov eax,1; ret。原文保留，提示不插入，
+#                  也就不会出现「提示跑到别人消息下面」。
+#   True          提示：替换点挂后缀桩，提示带「已阻止」。代价是提示成为独立条目，
+#                  排在会话列表末尾（微信按 newmsgid 定位条目，id 一改就找不到了）。
+TIP_MODE = False
 # ---------------------------------------------------------------- 后缀补丁
 # 目标：把「"XXX" 撤回了一条消息」变成「"XXX" 撤回了一条消息 已阻止」。
 # 做法：只改磁盘 DLL，把提示替换点那条 call（移动赋值）改成 call 代码洞；
@@ -303,9 +310,27 @@ def b_jump(b):
     return b"\xE9" + struct.pack("<I", rel) + b"\x90\x90"
 
 
+def b_orig():
+    """(B) 的原版字节：mov [rsi+0x248], rax。"""
+    return PATCH_B_MOV + B_ORIG_TAIL
+
+
+def call_ma(b):
+    """hook 点原本那条 call —— 移动赋值。"""
+    rel = (b["ma_rva"] - (b["b_rva"] + HOOK_DELTA + 5)) & 0xFFFFFFFF
+    return b"\xE8" + struct.pack("<I", rel)
+
+
 def already_patched(pe, info):
     b_off = info.get("b_off")
     if not b_off:
+        return False
+    func_off = info.get("func_off")
+    quiet = (func_off is not None
+             and pe.data[func_off:func_off + len(FUNC_STUB)] == FUNC_STUB)
+    if not TIP_MODE:
+        return quiet and pe.data[b_off:b_off + 7] == b_orig()
+    if quiet:
         return False
     b = suffix_build(pe, info)
     if not b:
@@ -328,10 +353,12 @@ def already_patched(pe, info):
 
 
 def build_patch(info, data, pe=None):
-    """返回 [(offset, new_bytes), ...]，按顺序叠加：
-    1) 把历史补丁留下的 E9 / 31 C0 / 入口 stub 还原成原版
-    2) (B)：mov [rsi+disp32],rax 改成 sub [rsi+disp32],rax
-    3) 拿到 build 参数时，把提示替换点挂到代码洞，给提示加后缀
+    """返回 [(offset, new_bytes), ...]。
+
+    默认（静默）：(B) 还原成原版 mov，撤回处理函数入口短路成一条 ret。
+    原文保留、提示不插入，也就不存在「提示对不上原文位置」。
+
+    提示模式：替换点挂后缀桩，提示带「已阻止」，代价是提示成为独立条目排在列表末尾。
     """
     steps = []
     j_off = info["jcc_off"]
@@ -342,18 +369,32 @@ def build_patch(info, data, pe=None):
     if data[d_off:d_off + 2] == OLD_TEST:
         steps.append((d_off, PATCH_TEST))
 
-    # 清理历史补丁留下的入口短路
-    off = info.get("func_off")
-    if off is not None and data[off:off + len(FUNC_STUB)] == FUNC_STUB:
-        steps.append((off, ENTRY_ORIG))
-
     b_off = info.get("b_off")
     if not b_off:
-        raise SystemExit("失败：没定位到长度字段写回指令 (B)，无法打补丁。")
-
+        raise SystemExit("失败：没定位到长度写回指令 (B)，无法打补丁。")
     b = suffix_build(pe, info) if pe is not None else None
+    hook = b_off + HOOK_DELTA
+    func_off = info.get("func_off")
+
+    # 先把历史补丁回滚干净：(B) 回原版 mov、hook 回原来的 call
+    if data[b_off:b_off + 7] != b_orig() and (
+            data[b_off:b_off + 3] in (PATCH_B_MOV, PATCH_B_SUB)
+            or data[b_off:b_off + 1] == b"\xE9"):
+        steps.append((b_off, b_orig()))
+    if b and data[hook:hook + 1] == b"\xE8" and data[hook:hook + 5] != call_ma(b):
+        steps.append((hook, call_ma(b)))
+
+    if not TIP_MODE:
+        if func_off is not None and data[func_off:func_off + len(FUNC_STUB)] != FUNC_STUB:
+            steps.append((func_off, FUNC_STUB))
+        return steps
+
+    # 提示模式：入口短路要先撤掉，否则替换点根本不会执行
+    if func_off is not None and data[func_off:func_off + len(FUNC_STUB)] == FUNC_STUB:
+        steps.append((func_off, ENTRY_ORIG))
+
     if not b:
-        # 未知 build：只把 mov 改成 sub（长度自减，正文不被覆盖）
+        # 未知 build：没有桩地址，只把 mov 改成 sub（长度自减，正文不被覆盖）
         if data[b_off:b_off + 3] == PATCH_B_MOV:
             steps.append((b_off, PATCH_B_SUB + data[b_off + 3:b_off + 7]))
         return steps
@@ -586,6 +627,7 @@ def mem_write(h, addr, payload):
 def patch_mem(info, log):
     done, skipped, failed = [], [], []
     b = build_params(info)
+    func_off = info.get("func_off")
     for pid in list(iter_pids(PROC_NAMES)):
         base = find_module_base(pid)
         if not base:
@@ -597,7 +639,14 @@ def patch_mem(info, log):
             continue
         try:
             addr = base + info["b_rva"]
-            if b:
+            if not TIP_MODE:
+                if func_off is None:
+                    failed.append((pid, "没定位到撤回处理函数入口"))
+                    continue
+                plan = [(base + func_off, FUNC_STUB), (addr, b_orig())]
+                if b:
+                    plan.append((base + info["b_rva"] + HOOK_DELTA, call_ma(b)))
+            elif b:
                 hook_off = info["b_rva"] + HOOK_DELTA
                 plan = [
                     (base + b["cave_rva"], suffix_blob(b)),
@@ -676,7 +725,10 @@ def patch_disk(info, pe, path, log, force=False):
         raise SystemExit("写盘失败：%s\n        （八成是微信还在运行占用着 DLL，先完全退出微信再试）" % e)
 
     # 回读校验
-    expect = b_jump(build_params(info)) if build_params(info) else PATCH_B_SUB
+    if not TIP_MODE:
+        expect = b_orig()
+    else:
+        expect = b_jump(build_params(info)) if build_params(info) else PATCH_B_SUB
     with open(path, "rb") as f:
         f.seek(info["b_off"])
         back = f.read(len(expect))
@@ -818,7 +870,17 @@ def main(argv=None):
     ap.add_argument("--permanent", action="store_true",
                     help="永久生效：自动关闭微信 -> 改 DLL -> 重新打开微信")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--tip", action="store_true",
+                    help="提示模式：撤回提示后面加「已阻止」（提示会排在列表末尾）")
+    ap.add_argument("--quiet", action="store_true",
+                    help="静默模式（默认）：原文保留，不插入撤回提示")
     args = ap.parse_args(argv)
+
+    global TIP_MODE
+    if args.tip:
+        TIP_MODE = True
+    elif args.quiet:
+        TIP_MODE = False
 
     os.makedirs(LOG_DIR, exist_ok=True)
     logf = os.path.join(LOG_DIR, "patch-%s.log" % time.strftime("%Y%m%d"))
@@ -853,6 +915,8 @@ def main(argv=None):
     log("  ImageBase 0x%X  TimeDateStamp 0x%08X  DllCharacteristics 0x%X"
         % (info["image_base"], info["timedate"], info["dll_char"]))
 
+    log("补丁模式: %s" % ("提示（带「已阻止」，提示独立成条排在末尾）" if TIP_MODE
+                         else "静默（原文保留，不插入撤回提示）"))
     patched_on_disk = already_patched(pe, info)
     log("盘上状态: %s" % ("已打补丁" if patched_on_disk else "原版"))
 
@@ -877,7 +941,8 @@ def main(argv=None):
         exe = start_wechat(dll)
         log("  已重新打开微信: %s" % (exe or "（没找到 Weixin.exe，请手动打开）"))
         log("\n已永久生效（直到微信更新覆盖 DLL）。测试：让对方撤回一条消息，"
-            "原文应当还在，提示后面多一句「已阻止」。")
+            + ("原文应当还在，提示后面多一句「已阻止」。" if TIP_MODE
+               else "原文应当还在，并且不会冒出撤回提示。"))
         return
 
     do_mem = args.mem or (not args.disk and bool(running))

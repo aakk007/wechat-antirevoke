@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wechat_antirevoke as core
 
 APP_NAME = "微信防撤回"
-VERSION = "v2.8"
+VERSION = "v2.9"
 TITLE = APP_NAME + " " + VERSION
 FONT = "Microsoft YaHei UI"
 
@@ -905,6 +905,10 @@ class App(QWidget):
         act.setCheckable(True)
         act.setChecked(self._reopen)
         act.toggled.connect(lambda v: setattr(self, "_reopen", bool(v)))
+        tip = m.addAction("撤回提示加「已阻止」")
+        tip.setCheckable(True)
+        tip.setChecked(core.TIP_MODE)
+        tip.toggled.connect(lambda v: setattr(core, "TIP_MODE", bool(v)))
         m.addSeparator()
         m.addAction("只打内存补丁（不重启微信）", self.patch_mem)
         m.addAction("从备份还原", self.restore_permanent)
@@ -1323,16 +1327,17 @@ class App(QWidget):
         except Exception:
             b = None
         ver = core.dll_version(self.dll)
-        head = "微信版本　%s（%s）" % (ver, "已适配" if b else "只保留原文")
-        if b:
+        bp = core.build_params(dict(self.info, timedate=self.pe.timedate))
+        head = "微信版本　%s（%s）" % (ver, "已适配" if bp else "只保留原文")
+        if b and core.TIP_MODE:
             lines = [head,
                      "补丁点　0x%X　　代码洞　0x%X" % (self.info["b_rva"],
                                                        b["cave_rva"]),
-                     "撤回提示　原文保留，提示后加「已阻止」"]
+                     "撤回提示　原文保留，提示后加「已阻止」（独立成条，排在末尾）"]
         else:
             lines = [head,
                      "补丁点　0x%X" % self.info["b_rva"],
-                     "撤回提示　原文保留，不加后缀"]
+                     "撤回提示　原文保留，不插入提示"]
         bak = os.path.join(core.BACKUP_DIR, "Weixin.dll.%s.bak" % ver)
         lines.append("备份　%s" % ("有，可还原" if os.path.isfile(bak) else "没有"))
         d = os.path.dirname(self.dll)
@@ -1343,9 +1348,11 @@ class App(QWidget):
 
     def about(self):
         names = core.support_range()
+        tip = ("撤回提示后面多一句「已阻止」。" if core.TIP_MODE
+               else "不插入撤回提示，聊天看着像没撤回。")
         d = GlassDialog(APP_NAME + " " + VERSION,
                         ["对方撤回消息时，原文留在聊天记录里，",
-                         "撤回提示后面多一句「已阻止」。",
+                         tip,
                          "现在适配 " + names + "。",
                          "仓库：", REPO_PAGE,
                          "新版：", RELEASES_PAGE], self)
