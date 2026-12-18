@@ -67,7 +67,7 @@ SIG_MAIN = re.compile(
     rb"\x89\xC3(?:\x84\xC0|\x31\xC0)(?:\x0F\x85....|\xE9....\x90)"
     rb"\x48\x8B\x95....\x48\x8D\x8D")
 # (B)：nop ; mov [rsi+disp32],rax   （disp32 高 2 字节为 0，结构体偏移不会超过 0xFFFF）
-SIG_BLOCK_B = re.compile(rb"\x90\x48(?:\x89|\x29)\x86..\x00\x00")
+SIG_BLOCK_B = re.compile(rb"\x90(?:\x48(?:\x89|\x29)\x86..\x00\x00|\xE9....)")
 
 PATCH_TEST = b"\x84\xC0"        # test al,al —— 原版
 OLD_TEST = b"\x31\xC0"          # 历史补丁留下的 xor eax,eax
@@ -94,15 +94,56 @@ KNOWN_BUILDS = {
                      ma_rva=0xFF030, malloc_rva=0x77A8A6C, cave_rva=0x77C1EE7),
     0x6B1673E7: dict(ver="4.2.1.52", b_rva=0x232B32D,
                      ma_rva=0xFDD90, malloc_rva=0x7BC91DC, cave_rva=0x5CF7A08),
+    0x6B214021: dict(ver="4.2.1.56", b_rva=0x2322D0D,
+                     ma_rva=0xFDD90, malloc_rva=0x7BD8FAC, cave_rva=0x5D03808),
 }
 HOOK_DELTA = 0x75             # 相对 b_off：b_off 是长度写回那条 mov 的起点
-SC_CALL_MALLOC = 0x2F         # 模板里两条 call 的 E8 偏移：malloc / 移动赋值
-SC_CALL_MOVE   = 0x6D
 SC_TEMPLATE = bytes.fromhex(
-    "5356574154415541564883EC48FC4989CD4989D4498B5C24104C89E6498B4424"
-    "184883F8107204498B3424488D4B0BE8516BFEFF4989C64889C74889D9F3A448"
-    "B820E5B7B2E998BBE64989041E6641C7441E08ADA2488D430A4C893424488944"
-    "241048894424184C89E94889E2E8D7D093F84883C448415E415D415C5F5E5BC3")
+    # push rbx,rsi,rdi,r12,r13,r14 ; sub rsp,0x48 ; cld
+    "5356574154415541564883EC48FC"
+    "4989CD"            # mov r13, rcx            目标串
+    "4989D4"            # mov r12, rdx            源串（撤回提示）
+    "498B5C2418"        # mov rbx, [r12+0x18]     源串长度，不是 capacity
+    "4C89E6"            # mov rsi, r12
+    "4883FB10"          # cmp rbx, 0x10
+    "7204"              # jb  +4                  长度 < 16 -> 内联缓冲
+    "498B3424"          # mov rsi, [r12]          堆缓冲
+    "803EE4"            # cmp byte [rsi], 0xE4    「你」= E4 BD A0
+    "750C"              # jne 拼后缀
+    "807E01BD"          # cmp byte [rsi+1], 0xBD
+    "7506"              # jne 拼后缀
+    "807E02A0"          # cmp byte [rsi+2], 0xA0
+    "7452"              # je  自己撤回 -> 原样搬
+    "488D4B0B"          # lea rcx, [rbx+0xB]      长度 + 「 已阻止」10 字节
+    "E800000000"        # call malloc             <- SC_CALL_MALLOC
+    "4989C6"            # mov r14, rax
+    "4889C7"            # mov rdi, rax
+    "4889D9"            # mov rcx, rbx
+    "F3A4"              # rep movsb
+    "48B820E5B7B2E998BBE6"      # mov rax, " 已阻"
+    "4989041E"                  # mov [r14+rbx], rax
+    "6641C7441E08ADA2"          # mov word [r14+rbx+8], "止"
+    "488D430A"                  # lea rax, [rbx+0xA]   新长度
+    "4C893424"                  # mov [rsp], r14
+    "4889442410"                # mov [rsp+0x10], rax  容量
+    "4889442418"                # mov [rsp+0x18], rax  长度
+    "48C744240800000000"        # mov qword [rsp+8], 0
+    "4C89E9"                    # mov rcx, r13
+    "4889E2"                    # mov rdx, rsp
+    "E800000000"                # call 移动赋值        <- SC_CALL_MOVE
+    "EB0B"                      # jmp 收尾
+    "4C89E9"                    # 自己撤回：mov rcx, r13
+    "4C89E2"                    # mov rdx, r12
+    "E800000000"                # call 移动赋值        <- SC_CALL_MOVE_SELF
+    "4883C448"                  # add rsp, 0x48
+    "415E415D415C5F5E5BC3")     # pop r14,r13,r12,rdi,rsi,rbx ; ret
+SC_CALL_MALLOC    = 0x3B      # 三条 call 的 E8 在模板里的偏移
+SC_CALL_MOVE      = 0x82
+SC_CALL_MOVE_SELF = 0x8F
+assert len(SC_TEMPLATE) == 162
+assert all(SC_TEMPLATE[o] == 0xE8 for o in (SC_CALL_MALLOC, SC_CALL_MOVE, SC_CALL_MOVE_SELF))
+B_TRAMP_DELTA = len(SC_TEMPLATE)      # 后缀桩之后紧接着放 (B) 跳板
+B_ZERO_CODE = bytes.fromhex("31C048898648020000")   # xor eax,eax ; mov [rsi+0x248],rax
 
 PROC_NAMES = ("Weixin.exe",)
 
@@ -222,28 +263,60 @@ def locate(pe):
 
 def suffix_build(pe, info):
     """返回本 build 的后缀补丁参数；build 不在表里（或 B 点对不上）返回 None。"""
-    b = KNOWN_BUILDS.get(getattr(pe, "timedate", None))
+    return build_params(dict(info, timedate=getattr(pe, "timedate", None)))
+
+
+def build_params(info):
+    """按 info 里的 TimeDateStamp 取 build 参数；B 点对不上就当未知 build。"""
+    b = KNOWN_BUILDS.get(info.get("timedate"))
     if not b or info.get("b_rva") != b["b_rva"]:
         return None
     return b
 
 
+def b_patched(cur):
+    """(B) 处读到的字节是否已经是补丁状态（跳板 E9 或旧的 sub）。"""
+    return bool(cur) and (cur[:3] == PATCH_B_SUB or cur[:1] == b"\xE9")
+
+
 def suffix_blob(b):
-    """按 build 参数生成代码洞字节：malloc / 移动赋值两条 call 的 rel32 现算。"""
+    """按 build 参数生成代码洞字节：malloc 与两条移动赋值 call 的 rel32 现算。"""
     blob = bytearray(SC_TEMPLATE)
-    for at, target in ((SC_CALL_MALLOC, b["malloc_rva"]), (SC_CALL_MOVE, b["ma_rva"])):
+    for at, target in ((SC_CALL_MALLOC, b["malloc_rva"]),
+                       (SC_CALL_MOVE, b["ma_rva"]),
+                       (SC_CALL_MOVE_SELF, b["ma_rva"])):
         rel = (target - (b["cave_rva"] + at + 5)) & 0xFFFFFFFF
         blob[at + 1:at + 5] = struct.pack("<I", rel)
     return bytes(blob)
 
 
+def b_tramp(b):
+    """(B) 跳板：长度字段写 0，再跳回原指令后面。写 0 而不是让它自减成负数。"""
+    at = b["cave_rva"] + B_TRAMP_DELTA + len(B_ZERO_CODE)
+    rel = (b["b_rva"] + 7 - (at + 5)) & 0xFFFFFFFF
+    return B_ZERO_CODE + b"\xE9" + struct.pack("<I", rel)
+
+
+def b_jump(b):
+    """(B) 那 7 个字节：跳跳板 + 两个 nop。"""
+    rel = (b["cave_rva"] + B_TRAMP_DELTA - (b["b_rva"] + 5)) & 0xFFFFFFFF
+    return b"\xE9" + struct.pack("<I", rel) + b"\x90\x90"
+
+
 def already_patched(pe, info):
     b_off = info.get("b_off")
-    if not b_off or pe.data[b_off:b_off + 3] != PATCH_B_SUB:
+    if not b_off:
         return False
     b = suffix_build(pe, info)
     if not b:
-        return True                      # 只装了 (B) 也算已打补丁
+        return pe.data[b_off:b_off + 3] == PATCH_B_SUB   # 未知 build 只装 (B)
+    tramp_rva = b["cave_rva"] + B_TRAMP_DELTA
+    tramp = pe.rva2off(tramp_rva)
+    tramp_bytes = b_tramp(b)
+    if (pe.data[b_off:b_off + 1] != b"\xE9" or tramp is None
+            or info["b_rva"] + 5 + struct.unpack_from("<i", pe.data, b_off + 1)[0] != tramp_rva
+            or pe.data[tramp:tramp + len(tramp_bytes)] != tramp_bytes):
+        return False
     cave = pe.rva2off(b["cave_rva"])
     if not cave:
         return False
@@ -277,28 +350,51 @@ def build_patch(info, data, pe=None):
     b_off = info.get("b_off")
     if not b_off:
         raise SystemExit("失败：没定位到长度字段写回指令 (B)，无法打补丁。")
-    if data[b_off:b_off + 3] == PATCH_B_MOV:
-        steps.append((b_off, PATCH_B_SUB + data[b_off + 3:b_off + 7]))
 
-    # 后缀补丁：把 call 移动赋值换成 call 代码洞（仅 KNOWN_BUILDS 里实测过的 build）
     b = suffix_build(pe, info) if pe is not None else None
-    if b:
-        cave = pe.rva2off(b["cave_rva"])
-        hook = b_off + HOOK_DELTA
-        blob = suffix_blob(b)
-        hooked = cave is not None and data[cave:cave + len(blob)] == blob
-        # 钩子点必须还是那条 call，且目标就是本 build 的移动赋值 —— 否则宁可不装后缀
-        origin = (data[hook] == 0xE8
-                  and info["b_rva"] + HOOK_DELTA + 5
-                  + struct.unpack_from("<i", data, hook + 1)[0] == b["ma_rva"])
-        if cave is not None and not hooked:
-            if origin:
-                if set(data[cave:cave + len(blob)]) - {0xCC, 0x00}:
-                    raise SystemExit("失败：代码洞 RVA 0x%X 已被占用，不能写后缀补丁。"
-                                     % b["cave_rva"])
-                rel = (b["cave_rva"] - (b["b_rva"] + HOOK_DELTA + 5)) & 0xFFFFFFFF
-                steps.append((cave, blob))
-                steps.append((hook, b"\xE8" + struct.pack("<I", rel)))
+    if not b:
+        # 未知 build：只把 mov 改成 sub（长度自减，正文不被覆盖）
+        if data[b_off:b_off + 3] == PATCH_B_MOV:
+            steps.append((b_off, PATCH_B_SUB + data[b_off + 3:b_off + 7]))
+        return steps
+
+    cave = pe.rva2off(b["cave_rva"])
+    if cave is None:
+        raise SystemExit("失败：代码洞 RVA 0x%X 不在文件里。" % b["cave_rva"])
+    hook = b_off + HOOK_DELTA
+    blob = suffix_blob(b)
+    tramp = b_tramp(b)
+    tramp_off = cave + B_TRAMP_DELTA
+    hook_bytes = b"\xE8" + struct.pack(
+        "<I", (b["cave_rva"] - (b["b_rva"] + HOOK_DELTA + 5)) & 0xFFFFFFFF)
+
+    # 钩子点必须还是那条 call：要么原目标就是移动赋值，要么已经指向本代码洞
+    if data[hook] == 0xE8:
+        tgt = (info["b_rva"] + HOOK_DELTA + 5
+               + struct.unpack_from("<i", data, hook + 1)[0])
+    else:
+        tgt = None
+    origin, ours = tgt == b["ma_rva"], tgt == b["cave_rva"]
+    if not (origin or ours):
+        raise SystemExit("失败：后缀 hook 点 0x%X 已不是预期的 call，停止写入。"
+                         % (info["b_rva"] + HOOK_DELTA))
+
+    # 代码洞：前半段后缀桩，后半段 (B) 跳板
+    if data[cave:cave + len(blob)] != blob:
+        if not ours and set(data[cave:cave + len(blob)]) - {0xCC, 0x00}:
+            raise SystemExit("失败：代码洞 RVA 0x%X 已被占用，不能写后缀补丁。"
+                             % b["cave_rva"])
+        steps.append((cave, blob))
+    if data[tramp_off:tramp_off + len(tramp)] != tramp:
+        if set(data[tramp_off:tramp_off + len(tramp)]) - {0xCC, 0x00}:
+            raise SystemExit("失败：代码洞后半段（(B) 跳板）被别的补丁占了。")
+        steps.append((tramp_off, tramp))
+
+    # (B)：改成跳跳板，由跳板把长度字段写 0
+    if data[b_off:b_off + 7] != b_jump(b):
+        steps.append((b_off, b_jump(b)))
+    if data[hook:hook + 5] != hook_bytes:
+        steps.append((hook, hook_bytes))
     return steps
 
 
@@ -381,6 +477,14 @@ def find_dll(explicit=None):
 
 def version_key(s):
     return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.\-_]", s))
+
+
+def support_range():
+    """已适配的微信版本，写成区间：「4.2.1.11 - 4.2.1.56」。"""
+    vers = sorted((v["ver"] for v in KNOWN_BUILDS.values()), key=version_key)
+    if not vers:
+        return "无"
+    return vers[0] if len(vers) == 1 else "%s - %s" % (vers[0], vers[-1])
 
 
 def dll_version(path):
@@ -481,6 +585,7 @@ def mem_write(h, addr, payload):
 
 def patch_mem(info, log):
     done, skipped, failed = [], [], []
+    b = build_params(info)
     for pid in list(iter_pids(PROC_NAMES)):
         base = find_module_base(pid)
         if not base:
@@ -492,26 +597,53 @@ def patch_mem(info, log):
             continue
         try:
             addr = base + info["b_rva"]
-            cur = mem_read(h, addr, 3)
-            if cur is None:
-                failed.append((pid, "读内存失败 %d" % ctypes.get_last_error()))
+            if b:
+                hook_off = info["b_rva"] + HOOK_DELTA
+                plan = [
+                    (base + b["cave_rva"], suffix_blob(b)),
+                    (base + b["cave_rva"] + B_TRAMP_DELTA, b_tramp(b)),
+                    (base + hook_off, b"\xE8" + struct.pack(
+                        "<I", (b["cave_rva"] - (hook_off + 5)) & 0xFFFFFFFF)),
+                    (addr, b_jump(b)),
+                ]
+            else:
+                cur = mem_read(h, addr, 3)
+                if cur is None:
+                    failed.append((pid, "读内存失败 %d" % ctypes.get_last_error()))
+                    continue
+                if cur == PATCH_B_SUB:
+                    skipped.append((pid, "已是补丁状态"))
+                    continue
+                if cur != PATCH_B_MOV:
+                    failed.append((pid, "字节不匹配 %s @0x%X" % (cur.hex(" "), addr)))
+                    continue
+                rest = mem_read(h, addr + 3, 4) or b""
+                plan = [(addr, PATCH_B_SUB + rest)]
+
+            pending, bad = [], None
+            for at, new in plan:
+                have = mem_read(h, at, len(new))
+                if have is None:
+                    bad = "读内存失败 @0x%X" % at
+                    break
+                if have != new:
+                    pending.append((at, new))
+            if bad:
+                failed.append((pid, bad))
                 continue
-            if cur == PATCH_B_SUB:
+            if not pending:
                 skipped.append((pid, "已是补丁状态"))
                 continue
-            if cur != PATCH_B_MOV:
-                failed.append((pid, "字节不匹配 %s @0x%X" % (cur.hex(" "), addr)))
-                continue
-            rest = mem_read(h, addr + 3, 4)
-            ok, msg = mem_write(h, addr, PATCH_B_SUB + rest)
-            back = mem_read(h, addr, 3)
-            if ok and back == PATCH_B_SUB:
-                done.append((pid, hex(addr)))
-                log("  pid %-6d 写入 0x%X  回读 %s  OK"
-                    % (pid, addr, back.hex(" ").upper()))
+            for at, new in pending:
+                ok, msg = mem_write(h, at, new)
+                if not ok:
+                    bad = "%s @0x%X" % (msg, at)
+                    break
+            if bad:
+                failed.append((pid, bad))
             else:
-                failed.append((pid, "%s / 回读 %s"
-                               % (msg, back.hex(" ") if back else "None")))
+                done.append((pid, hex(addr)))
+                log("  pid %-6d 写入 0x%X（%d 段）OK" % (pid, addr, len(pending)))
         finally:
             k32.CloseHandle(h)
     return done, skipped, failed
@@ -544,12 +676,13 @@ def patch_disk(info, pe, path, log, force=False):
         raise SystemExit("写盘失败：%s\n        （八成是微信还在运行占用着 DLL，先完全退出微信再试）" % e)
 
     # 回读校验
+    expect = b_jump(build_params(info)) if build_params(info) else PATCH_B_SUB
     with open(path, "rb") as f:
         f.seek(info["b_off"])
-        back = f.read(3)
-    if back != PATCH_B_SUB:
+        back = f.read(len(expect))
+    if back != expect:
         raise SystemExit("写后回读不一致：%s" % back.hex(" "))
-    log("  写入成功，回读长度字段写回 = %s" % back.hex(" ").upper())
+    log("  写入成功，回读 (B) = %s" % back.hex(" ").upper())
     return bak
 
 

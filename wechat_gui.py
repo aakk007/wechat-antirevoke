@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wechat_antirevoke as core
 
 APP_NAME = "微信防撤回"
-VERSION = "v2.7"
+VERSION = "v2.8"
 TITLE = APP_NAME + " " + VERSION
 FONT = "Microsoft YaHei UI"
 
@@ -833,9 +833,7 @@ class App(QWidget):
         for w in self.findChildren(QWidget):
             w.installEventFilter(self)
 
-        names = "、".join(b["ver"] for b in
-                         sorted(core.KNOWN_BUILDS.values(), key=lambda x: x["ver"]))
-        self.lb_support.setText("适配 " + names)
+        self.lb_support.setText("适配 " + core.support_range())
 
     # ---------------------------------------------------------------- 玻璃与窗
     def showEvent(self, e):
@@ -955,12 +953,12 @@ class App(QWidget):
                 if not h:
                     continue
                 try:
-                    cur = core.mem_read(h, base + info["b_rva"], len(core.PATCH_B_SUB))
+                    cur = core.mem_read(h, base + info["b_rva"], 7)
                 finally:
                     core.k32.CloseHandle(h)
                 if cur is None:
                     continue
-                mem = "patched" if cur == core.PATCH_B_SUB else "clean"
+                mem = "patched" if core.b_patched(cur) else "clean"
                 break
         self.bridge.stat.emit(dict(cands=cands, dll=dll, pe=pe, info=info,
                                    state=state, pids=pids, mem=mem, err=err))
@@ -1344,8 +1342,7 @@ class App(QWidget):
         GlassDialog.note(self, "补丁详情", lines)
 
     def about(self):
-        names = "、".join(b["ver"] for b in
-                         sorted(core.KNOWN_BUILDS.values(), key=lambda x: x["ver"]))
+        names = core.support_range()
         d = GlassDialog(APP_NAME + " " + VERSION,
                         ["对方撤回消息时，原文留在聊天记录里，",
                          "撤回提示后面多一句「已阻止」。",
@@ -1397,4 +1394,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
