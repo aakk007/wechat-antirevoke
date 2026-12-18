@@ -123,19 +123,21 @@ SC_TEMPLATE = bytes.fromhex(
     "48B820E5B7B2E998BBE6"      # mov rax, " 已阻"
     "4989041E"                  # mov [r14+rbx], rax
     "6641C7441E08ADA2"          # mov word [r14+rbx+8], "止"
+    "41C6441E0A00"              # mov byte [r14+rbx+0xA], 0   终止符，否则 c_str() 读到堆尾巴
     "488D430A"                  # lea rax, [rbx+0xA]   新长度
     "4C893424"                  # mov [rsp], r14
     "48C744240800000000"        # mov qword [rsp+8], 0
     "4889442410"                # mov [rsp+0x10], rax  size
-    "4889442418"                # mov [rsp+0x18], rax  capacity
+    "488D4B0F"                  # lea rcx, [rbx+0xF]   capacity（缓冲区 len+0x10）
+    "48894C2418"                # mov [rsp+0x18], rcx
     "4C89E9"                    # mov rcx, r13
     "4889E2"                    # mov rdx, rsp
     "E800000000"                # call 移动赋值        <- SC_CALL_MOVE
     "4883C448"                  # add rsp, 0x48
     "415E415D415C5F5E5BC3")     # pop r14,r13,r12,rdi,rsi,rbx ; ret
 SC_CALL_MALLOC = 0x29         # 两条 call 的 E8 在模板里的偏移
-SC_CALL_MOVE   = 0x70
-assert len(SC_TEMPLATE) == 131
+SC_CALL_MOVE   = 0x7A
+assert len(SC_TEMPLATE) == 141
 assert all(SC_TEMPLATE[o] == 0xE8 for o in (SC_CALL_MALLOC, SC_CALL_MOVE))
 STUB_HEAD = SC_TEMPLATE[:11]   # 桩开头 11 字节，用来认出「上次自己写进去的那段」
 PROC_NAMES = ("Weixin.exe",)
@@ -307,7 +309,7 @@ def already_patched(pe, info):
     b = suffix_build(pe, info)
     if not b:
         return pe.data[b_off:b_off + 3] == PATCH_B_SUB   # 未知 build 只装 (B)
-    if pe.data[b_off:b_off + 7] != b_orig():
+    if pe.data[b_off:b_off + 7] != PATCH_B_SUB + B_ORIG_TAIL:
         return False
     cave = pe.rva2off(b["cave_rva"])
     if not cave:
@@ -393,9 +395,11 @@ def build_patch(info, data, pe=None):
             raise SystemExit("失败：代码洞 RVA 0x%X 已被占用，不能写后缀补丁。"
                              % b["cave_rva"])
         steps.append((cave, blob))
-    # (B) 必须留在原版：newmsgid 一改，提示就找不到原来那条，必然错位
-    if data[b_off:b_off + 7] != b_orig():
-        steps.append((b_off, b_orig()))
+    # (B) 改成 sub：不写 newmsgid，微信就找不到原来那条，也就不会删掉它 ——
+    # 原文保住了，代价是提示只能作为新条目追加到列表末尾。
+    patch_b = PATCH_B_SUB + B_ORIG_TAIL
+    if data[b_off:b_off + 7] != patch_b:
+        steps.append((b_off, patch_b))
     if data[hook:hook + 5] != hook_bytes:
         steps.append((hook, hook_bytes))
     return steps
@@ -614,7 +618,7 @@ def patch_mem(info, log):
                     (base + b["cave_rva"], suffix_blob(b)),
                     (base + hook_off, b"\xE8" + struct.pack(
                         "<I", (b["cave_rva"] - (hook_off + 5)) & 0xFFFFFFFF)),
-                    (addr, b_orig()),
+                    (addr, PATCH_B_SUB + B_ORIG_TAIL),
                 ]
             else:
                 cur = mem_read(h, addr, 3)
@@ -686,7 +690,7 @@ def patch_disk(info, pe, path, log, force=False):
         raise SystemExit("写盘失败：%s\n        （八成是微信还在运行占用着 DLL，先完全退出微信再试）" % e)
 
     # 回读校验
-    expect = b_orig() if build_params(info) else PATCH_B_SUB
+    expect = (PATCH_B_SUB if TIP_MODE else PATCH_B_MOV) + B_ORIG_TAIL
     with open(path, "rb") as f:
         f.seek(info["b_off"])
         back = f.read(len(expect))
@@ -873,7 +877,7 @@ def main(argv=None):
     log("  ImageBase 0x%X  TimeDateStamp 0x%08X  DllCharacteristics 0x%X"
         % (info["image_base"], info["timedate"], info["dll_char"]))
 
-    log("补丁模式: %s" % ("提示（原位，带「已阻止」）" if TIP_MODE
+    log("补丁模式: %s" % ("提示（原文保留，提示带「已阻止」排在末尾）" if TIP_MODE
                          else "静默（原文保留，不插入撤回提示）"))
     patched_on_disk = already_patched(pe, info)
     log("盘上状态: %s" % ("已打补丁" if patched_on_disk else "原版"))
